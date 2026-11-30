@@ -37,10 +37,10 @@ index 0000000..ea6e276
 @@ -0,0 +1,139 @@
 +/*
 + * r27.69：设置页「切换输入法」状态卡片下方的工具快捷栏（独立文件，不触碰上游代码）。
-+ * 2 列 × 2 行共 4 个按钮，样式与设置页其它卡片一致（HomeCardView）。
++ * 3 列 × 2 行共 6 个按钮，样式与设置页其它卡片一致（HomeCardView）。
 + * 标题「常用工具」右侧带三点(⋮)入口，点击打开工具管理页(ToolActivity)。
-+ * 四个按钮图标统一用工具箱(ic_iconpark_toolkit_24)，三点入口仍用 home_more。
-+ * 取值：init.lua 里 show=true 的固定显示；有最近使用时 show 最多 3 个、留 1 位给最近使用；
++ * 六个按钮图标统一用工具箱(ic_iconpark_toolkit_24)，三点入口仍用 home_more。
++ * 取值：init.lua 里 show=true 的固定显示；有最近使用时 show 最多 5 个、留 1 位给最近使用；
 + * 都没有则按目录顺序补足；一个工具都没有时整栏隐藏。
 + * 只做纯文本读取与脚本启动，绝不执行工具里的 Lua 代码。
 + */
@@ -66,7 +66,7 @@ index 0000000..ea6e276
 +
 +public class RecentToolsBar extends LinearLayout {
 +
-+    private static final int BUTTON_COUNT = 4;
++    private static final int BUTTON_COUNT = 6;
 +    private final Context mContext;
 +    private final HomeAppearance a;
 +    private String mToolsDir;
@@ -120,13 +120,13 @@ index 0000000..ea6e276
 +        tp.bottomMargin = a.dp(10);
 +        addView(titleRow, tp);
 +
-+        // 两列两行：每两个按钮一行，各占 1 份宽度
-+        for (int i = 0; i < tools.size(); i += 2) {
++        // 三列两行：每三个按钮一行，各占 1 份宽度
++        for (int i = 0; i < tools.size(); i += 3) {
 +            LinearLayout row = new LinearLayout(mContext);
 +            row.setOrientation(LinearLayout.HORIZONTAL);
 +            row.setGravity(Gravity.TOP);
 +            row.setBaselineAligned(false);
-+            for (int j = 0; j < 2 && i + j < tools.size(); j++) {
++            for (int j = 0; j < 3 && i + j < tools.size(); j++) {
 +                final String name = tools.get(i + j);
 +                String label = ToolHistory.displayName(mToolsDir, name);
 +                HomeCardView card = new HomeCardView(mContext, a,
@@ -308,7 +308,7 @@ index 0000000..ac7ca4e
 +        return picked;
 +    }
 +
-+    //========== r27.68：show 字段 / 显示名 / 2×2 按钮取值 ==========
++    //========== r27.68：show 字段 / 显示名 / 3×2 按钮取值 ==========
 +
 +    /**
 +     * 纯文本读取工具目录下 init.lua 的 show 字段（绝不执行 Lua）。
@@ -393,7 +393,7 @@ index 0000000..ac7ca4e
 +    }
 +
 +    /**
-+     * r27.68：决定工具条 2×2 共 n 个按钮的取值：
++     * r27.68：决定工具条 3×2 共 n 个按钮的取值：
 +     * 1) 有 show=true 的工具 → 固定显示；有最近使用时最多 n-1 个（留最后 1 位给最近使用），
 +     *    没有最近使用时可占满 n 个；
 +     * 2) 没有 show → 用最近使用补足；

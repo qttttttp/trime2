@@ -18,10 +18,12 @@
        - click      → 键主样式 key / functional / enter …（含 pressed）
        - long_click → key.long_click（含 pressed.long_click）
        - swipe_*    → key.hint / key.hint.up|down|left|right
-   * 所有改动先在内存累积，点【保存主题】时二选一：
+   * 所有改动先在内存累积，点【保存主题】时可选：
        - 覆盖原主题：把样式/键盘改动直接写回当前主题文件（自动备份为 .ts.bak）
+       - 覆盖原主题并重应用：写回后立即调 ThemeManager.setTheme 重新加载主题，改动即时生效（无需重启输入法）
        - 生成新主题：复制整份主题（字体/图片/脚本/键盘），再写回改动并改名为新主题
   部署：rime/tools/主题工作室/main.lua（同目录 init.lua）
+  版本：r27.212（①根治"查找时软键盘隐藏导致整个工具退出"：TextWatcher是Java→Lua回调边界，逃逸异常会冒泡结束Activity；在addTextWatcher统一入口用pcall包住before/on/after三个回调(保护全部4个watcher:高亮/行号/撤销重做/筛选)，异常落盘监听器错误.txt不再外抛；含r27.175~211全部修复；顶层local不变=175）
 --]]
 
 -- 【r27.33】角标水平微调（dp，正=右移）。仅作用于 long_click 的 label 与按键 hint
@@ -1358,6 +1360,12 @@ end
 local currentTheme, themeDir, themeEnv = nil, nil, nil
 local currentVariant, styleDir, styleEnv = nil, nil, nil  -- 配色（样式真正来源）
 local currentKbdFile, kbdEnv = nil, nil
+-- 【r27.180】键盘整段源码编辑覆盖文本：非 nil 时保存走整文件覆盖，不走生成块增量。
+-- 用全局赋值（顶层 local 保持 175）；与 kbdEdits/kbdOps 互斥，写入整段时清空增量。
+kbdFullOverride = nil
+-- 【r27.182】任意 lua 文件整段覆盖映射：absPath -> text。键盘文件走 kbdFullOverride，
+-- require 的公共库（keys.lua 等）放这里，保存时逐个整文件覆盖。支持在编辑器顶部跳转。
+fullFileEdits = {}
 local kbdFallbackNote = nil  -- 键盘 rows 加载失败时记录的回退说明（诊断用）
 local kbdSelectReason = nil  -- 当前键盘的选择依据（诊断用：真机 get_keyboard 判断链）
 local kbdSourceNote = nil    -- 键盘配置来源（反射运行时 globals / 静态解析，诊断用）
@@ -1533,6 +1541,7 @@ liveTextsDisabled = false              -- 全局总开关：仅结构变化(增�
 liveTextsDisabledKeys = {}             -- 按键级：[r..","..k]=true 表示该键文字被改,停用其快照
 local function keySlot(r, k) return tostring(r) .. "," .. tostring(k) end
 function disableLiveTextOfKey(r, k)
+    if _G.__flexCtx and _G.__flexCtx.active then return end  -- flex 键无 rows 快照，跳过
     liveTextsDisabledKeys[keySlot(r, k)] = true
 end
 function markDirty(n)
@@ -3047,24 +3056,15 @@ function setPreviewCandidateWords(s)
     end)
 end
 
--- 点候选栏直接改候选样式：与真机 KeyStyle(candidate) 对齐的完整编辑面板。
--- 字段严格对应 CandidateView / CandidateAdapter 读取的键：
---   candidate.height / background / text_size / text_color
---   candidate.pressed.background / text_color（当前候选高亮）
---   candidate.comment.text_size / text_color / text（注释）
---   candidate.key.text / text_size / text_color / background（右侧更多候选按钮）
---   candidate.corner_radius（候选按钮圆角）
-function candidateSettingsDialog()
-    if not styleEnv then toast("样式还没加载好") return end
-    local lay = LinearLayout(activity)
-    lay.setOrientation(LinearLayout.VERTICAL)
-    lay.setPadding(dp(14), dp(6), dp(14), dp(6))
-
+-- 【r27.179 复用】候选栏 / 工具栏设置对话框共用的字段控件工厂。
+-- 原来 candidateSettingsDialog 与 toolbarSettingsDialog 各写一份 lab/numEdit/txtEdit/
+-- colorBtn（含颜色亮度算法），逐字重复。统一到这里，两个面板只管字段清单。
+-- 全部为局部函数/by-value 返回，返回的表是每面板独立实例，互不共享状态。
+function mkDialogFieldHelpers(lay)
     local function lab(t)
         local tv = TextView(activity)
         tv.setText(t); tv.setTextSize(11); tv.setTextColor(0xFF8B949E)
-        tv.setPadding(0, dp(8), 0, dp(2))
-        lay.addView(tv)
+        tv.setPadding(0, dp(8), 0, dp(2)); lay.addView(tv)
     end
     local function numEdit(init, hint)
         local et = EditText(activity)
@@ -3082,7 +3082,7 @@ function candidateSettingsDialog()
         lay.addView(et, LinearLayout.LayoutParams(-1, -2))
         return et
     end
-    -- 颜色按钮：state.value 保存选择结果，应用时再写回（颜色控件本身无 reader）
+    -- 颜色按钮：state.value 保存选择结果，应用时再读回；控件本身无 reader。
     local function colorBtn(path, label)
         local st = { value = tonumber(getValue(path)) }
         local b = Button(activity)
@@ -3109,6 +3109,50 @@ function candidateSettingsDialog()
         lay.addView(b, LinearLayout.LayoutParams(-1, -2))
         return st
     end
+    return { lab = lab, numEdit = numEdit, txtEdit = txtEdit, colorBtn = colorBtn }
+end
+
+-- 【r27.179 复用】应用一组字段到样式表的三个 apply 辅助，抽出避免候选/工具栏面板重复。
+-- 返回 applyNum/applyColor/applyText，共享传入的计数表 cnt（cnt.n 累加改动数）。
+function mkDialogApplyHelpers(cnt)
+    local function applyNum(path, et)
+        local init = tonumber(getValue(path))
+        local v = tonumber(tostring(et.getText()):match("[-%d%.]+") or "")
+        if v and v ~= init then setValue(path, v); cnt.n = cnt.n + 1 end
+    end
+    local function applyColor(path, st)
+        local v = st.value
+        if v ~= tonumber(getValue(path)) then
+            if type(v) == "number" then setValue(path, v) else unsetStyleValue(path) end
+            cnt.n = cnt.n + 1
+        end
+    end
+    local function applyText(path, et, fallback)
+        local s = tostring(et.getText())
+        if s == "" and fallback then s = fallback end
+        local init = getValue(path)
+        if s ~= tostring(init or "") then
+            if s == "" then unsetStyleValue(path) else setValue(path, s) end
+            cnt.n = cnt.n + 1
+        end
+    end
+    return { applyNum = applyNum, applyColor = applyColor, applyText = applyText }
+end
+
+-- 点候选栏直接改候选样式：与真机 KeyStyle(candidate) 对齐的完整编辑面板。
+-- 字段严格对应 CandidateView / CandidateAdapter 读取的键：
+--   candidate.height / background / text_size / text_color
+--   candidate.pressed.background / text_color（当前候选高亮）
+--   candidate.comment.text_size / text_color / text（注释）
+--   candidate.key.text / text_size / text_color / background（右侧更多候选按钮）
+--   candidate.corner_radius（候选按钮圆角）
+function candidateSettingsDialog()
+    if not styleEnv then toast("样式还没加载好") return end
+    local lay = LinearLayout(activity)
+    lay.setOrientation(LinearLayout.VERTICAL)
+    lay.setPadding(dp(14), dp(6), dp(14), dp(6))
+    local H = mkDialogFieldHelpers(lay)
+    local lab, numEdit, txtEdit, colorBtn = H.lab, H.numEdit, H.txtEdit, H.colorBtn
 
     lab("── 基础（candidate）──")
     lab("候选字号 candidate.text_size")
@@ -3154,28 +3198,9 @@ function candidateSettingsDialog()
     dlg.setTitle("候选栏设置（与真机样式同步）")
     dlg.setView(sv)
     dlg.setButton("应用", function()
-        local n = 0
-        local function applyNum(path, et)
-            local init = tonumber(getValue(path))
-            local v = tonumber(tostring(et.getText()):match("[-%d%.]+") or "")
-            if v and v ~= init then setValue(path, v); n = n + 1 end
-        end
-        local function applyColor(path, st)
-            local v = st.value
-            if v ~= tonumber(getValue(path)) then
-                if type(v) == "number" then setValue(path, v) else unsetStyleValue(path) end
-                n = n + 1
-            end
-        end
-        local function applyText(path, et, fallback)
-            local s = tostring(et.getText())
-            if s == "" and fallback then s = fallback end
-            local init = getValue(path)
-            if s ~= tostring(init or "") then
-                if s == "" then unsetStyleValue(path) else setValue(path, s) end
-                n = n + 1
-            end
-        end
+        local cnt = { n = 0 }
+        local A = mkDialogApplyHelpers(cnt)
+        local applyNum, applyColor, applyText = A.applyNum, A.applyColor, A.applyText
         applyNum("candidate.text_size", tsEt)
         applyNum("candidate.height", hEt)
         applyNum("candidate.corner_radius", crEt)
@@ -3194,7 +3219,7 @@ function candidateSettingsDialog()
         setPreviewCandidateWords(tostring(wEt.getText()))
         dlg.dismiss()
         renderPreview()
-        toast(n > 0 and ("已应用 " .. n .. " 项候选栏样式（保存主题时写入）")
+        toast(cnt.n > 0 and ("已应用 " .. cnt.n .. " 项候选栏样式（保存主题时写入）")
                     or "仅更新了预览选项")
     end)
     dlg.setButton2("取消", function() dlg.dismiss() end)
@@ -4058,7 +4083,996 @@ function rowsCount(rows)
     return (n > 0 and hasKeys) and n or 0
 end
 
+-- ===== r27.164 视图模式：直接拿真机键盘 View 数据/截图当预览（免补丁）=====
+-- 背景：flex_box / 动态布局键盘（数字九宫格等）没有 rows 字面量，静态解析抠不到骨架，
+--   旧逻辑回退 qwerty36 → 预览与真机完全不符（错乱）。真机 getKeyboardView() 是现成
+--   的权威数据源：draw(Canvas) 能 1:1 截出当前键盘画面（globals 诊断已实证 1280×877）。
+-- 原则：全部全局函数，不新增任何顶层 local（避免 luaj 顶层 local 超限 NPE）。
+-- 视图模式开关：仅在"当前键盘是 flex_box / 无法静态解析"时开启；rows 键盘走原渲染。
+__viewMode = false
+__viewKeys = nil        -- 从真机 View 树提取的键数据 {{text,x,y,w,h,label,corners},...}
+__viewBmp = nil         -- 最近一次键盘截图 Bitmap
+
+-- ===== r27.167 视图骨架编辑模式（免补丁、可编辑、即时重画 + flex_box 写回）=====
+-- 核心思路：flex_box 键盘是嵌套盒子树，现有 makeKeyView 深度耦合 rows/dump/seq 无法复用。
+--   改为：① 从真机 View 树提取每个键的绝对坐标/文字/角标（__grabViewKeys，r27.166 已修坐标）
+--         ② 从键盘脚本静态解析 flex_box，DFS 出与 View 顺序一致的键路径（写回目标）
+--         ③ 绝对坐标自绘每个键（套用主题样式，styleEdits 覆盖即时生效）
+--         ④ 点键弹出事件编辑，写 kbdEdits[flex路径]，导出时自动写回脚本。
+-- 全部全局函数，函数体内 local 属各自栈帧，不占主 chunk local 槽。
+__flexNodes = nil       -- 解析出的 flex_box 节点树（缓存）
+__flexKeyList = nil     -- DFS 出的键列表 {{path,key,click,style,label},...}（与 View 顺序一致）
+
+-- 从当前键盘脚本静态解析 flex_box = {...}（纯文本，绝不执行脚本）。
+function __parseFlexLayout()
+    if __flexNodes ~= nil then return __flexNodes end
+    __flexNodes = false    -- 标记已尝试，避免重复解析失败
+    if not themeDir or not currentKbdFile then return nil end
+    local path = themeDir .. "/keyboards/" .. tostring(currentKbdFile)
+    local src = readFile(path)
+    if not src then return nil end
+    local clean = stripLuaComments(src)
+    local s = clean:find("flex_box%s*=%s*{")
+    if not s then return nil end
+    local bs = clean:find("{", s)
+    if not bs then return nil end
+    -- 花括号配对（跳过字符串内的括号），截取整个 flex_box 字面量块
+    local depth, be = 0, nil
+    local i = bs
+    while i <= #clean do
+        local ch = clean:sub(i, i)
+        if ch == '"' or ch == "'" or ch == "[" then
+            local ni = mdSkipString(clean, i)
+            i = (ni and ni > i) and ni or (i + 1)
+        elseif ch == "{" then depth = depth + 1; i = i + 1
+        elseif ch == "}" then
+            depth = depth - 1
+            if depth == 0 then be = i break end
+            i = i + 1
+        else i = i + 1 end
+    end
+    if not be then return nil end
+    local ok, tree = pcall(parseLiteralTableText, clean:sub(bs, be))
+    if ok and type(tree) == "table" then __flexNodes = tree return tree end
+    return nil
+end
+
+-- DFS 遍历 flex_box 节点树，产出与 FlexboxLayout addView 顺序一致的键列表。
+-- Flexbox 约定：数字索引 [1..n] 是子盒子/键；keys={...} 是键数组；字符串字段是属性。
+-- FlexboxLayout 渲染顺序 = 声明顺序：先处理 keys 与数字索引子项在源码里的先后。
+-- 由于 Lua 表不保留"属性与子项的交错顺序"，按真机 Flexbox 实现：容器先遍历数字索引子项
+-- （按 [1],[2]...），每个盒子若有 keys 则 keys 内按键序加入；这与 number.lua 诊断一致。
+function __flexKeyListBuild()
+    __flexKeyList = {}
+    local root = __parseFlexLayout()
+    if not root then return __flexKeyList end
+    local function walk(node, prefix)
+        if type(node) ~= "table" then return end
+        -- 该节点的键数组
+        if type(node.keys) == "table" then
+            for i, k in ipairs(node.keys) do
+                if type(k) == "table" then
+                    __flexKeyList[#__flexKeyList + 1] = {
+                        path = prefix .. ".keys." .. i, key = k,
+                        click = type(k.click) == "string" and k.click or nil,
+                        style = type(k.style) == "string" and k.style or nil,
+                        label = type(k.label) == "string" and k.label or nil,
+                    }
+                end
+            end
+        end
+        -- 数字索引子盒子
+        for i, child in ipairs(node) do
+            if type(child) == "table" then walk(child, prefix .. "." .. i) end
+        end
+    end
+    -- root 本身即 flex_box 表，其数字索引是第一层子列
+    for i, child in ipairs(root) do
+        if type(child) == "table" then walk(child, "flex_box." .. i) end
+    end
+    return __flexKeyList
+end
+
+-- 【r27.171 abs 键盘写回】静态解析顶层 keys = {...}（AbsKeyboardView 键表），
+-- 产出与真机 addView 顺序一致的写回路径 keys.1 / keys.2 / ...。
+-- 真机 AbsKeyboardView.loadRows 按 mKeys.get(1..len) 顺序 addView，
+-- __grabViewKeys 的 DFS 遍历顺序 == 该顺序，所以第 i 个 View 键对应 keys[i]。
+-- 纯文本解析，绝不执行脚本；用全局缓存避免重复解析。
+function __parseAbsKeyList()
+    if __absKeyList ~= nil then return __absKeyList end
+    __absKeyList = {}
+    if not themeDir or not currentKbdFile then return __absKeyList end
+    local path = themeDir .. "/keyboards/" .. tostring(currentKbdFile)
+    local src = readFile(path)
+    if not src then return __absKeyList end
+    local clean = stripLuaComments(src)
+    -- 仅顶层 keys = {（行首），避免误抓 rows 里的行内 keys 字段
+    local bs = clean:find("^%s*keys%s*=%s*{")
+    if not bs then
+        -- 也可能不在首行：找换行后的 keys = {
+        local s2 = clean:find("\n%s*keys%s*=%s*{", 1)
+        if s2 then bs = clean:find("{", s2) end
+    else
+        bs = clean:find("{", bs)
+    end
+    if not bs then return __absKeyList end
+    local depth, be = 0, nil
+    for i = bs, #clean do
+        local ch = clean:sub(i, i)
+        if ch == '"' or ch == "'" or ch == "[" then
+            local ni = mdSkipString(clean, i)
+            i = (ni and ni > i) and ni or (i + 1)
+        elseif ch == "{" then depth = depth + 1
+        elseif ch == "}" then
+            depth = depth - 1
+            if depth == 0 then be = i break end
+        end
+    end
+    if not be then return __absKeyList end
+    local ok, arr = pcall(parseLiteralTableText, clean:sub(bs, be))
+    if not ok or type(arr) ~= "table" then return __absKeyList end
+    -- arr 是数组型表：每个元素 {x,y,width,height,click,label,...}
+    for i = 1, #arr do
+        local k = arr[i]
+        if type(k) == "table" then
+            __absKeyList[#__absKeyList + 1] = {
+                path = "keys." .. i, key = k,
+                click = type(k.click) == "string" and k.click or nil,
+                style = type(k.style) == "string" and k.style or nil,
+                label = type(k.label) == "string" and k.label or nil,
+            }
+        end
+    end
+    return __absKeyList
+end
+
+-- 视图骨架：把真机 View 键 + flex 路径配对，构造可自绘、可编辑的骨架。
+-- 每个 skel 键：{x,y,w,h,text,corners,fix,stName,path}
+--   fix = kbdEdits 覆盖值（编辑后立即反映），样式键从 channelField 实时读（styleEdits 覆盖即时生效）
+function __buildViewSkeleton()
+    local skel = { keys = {}, kbW = 0, kbH = 0 }
+    -- 真机键盘根尺寸（截图/坐标参考系）
+    pcall(function()
+        local Svc = luajava.bindClass("com.osfans.trime.TrimeService")
+        local inst = Svc.getInstance()
+        local kv = inst and inst.getKeyboardView() or nil
+        if kv then skel.kbW = kv.getWidth() or 0; skel.kbH = kv.getHeight() or 0 end
+    end)
+    if skel.kbW <= 0 or skel.kbH <= 0 then return nil end
+    local vk = __grabViewKeys() or {}
+    local flexList = __flexKeyListBuild() or {}
+    -- 【r27.171】abs 键盘（keys 表，AbsKeyboardView）没有 flex_box：flexList 为空，
+    -- 用 keys[i] 路径补齐，使 abs 键也能弹窗编辑写回 keys[i].click。
+    local kindNow = _G.__viewTargetKind
+    if not kindNow then kindNow = __targetViewKind() end
+    -- 【r27.172】abs 键盘路径不再依赖静态解析是否成功。真机 AbsKeyboardView.loadRows
+    -- 按 keys.get(i+1) 顺序 addView（源码 51-66 行），View 遍历顺序 == keys[1..n]，
+    -- 所以第 i 个 View 键的路径就是 "keys."..i，与脚本是字面量还是动态生成无关。
+    -- 静态解析结果只作事件回显补充（fk.key），拿不到也不影响路径。
+    local isAbs = (kindNow == "abs")
+    if isAbs and #flexList == 0 then
+        flexList = __parseAbsKeyList() or {}
+    end
+    -- 真机 View 类名也是 abs 的强信号（目标脚本判定失败时的兜底）
+    if not isAbs and _G.__lastKbdViewClass and tostring(_G.__lastKbdViewClass):find("Abs", 1, true) then
+        isAbs = true
+    end
+    for i, k in ipairs(vk) do
+        local fk = flexList[i]   -- View 顺序 == flex/abs 声明顺序
+        local path = nil
+        if isAbs then
+            -- abs：一律用 View 序号（权威），fk 只用于事件回显，不用它的 path
+            path = "keys." .. i
+            if not fk then fk = { key = nil } end
+        else
+            path = fk and fk.path or nil
+        end
+        -- 【r27.168 关键修复】样式名严格按真机 KeyView.java:110：getKeyStyle(v.getStyle(),
+        --   getKeyStyle("key"))——即键的 style 字段，没有就是 "key"。旧版错把 click 事件名
+        --   当样式名（如 "1"/"k0"），样式表取不到 → 颜色/字号/按键背景全错。
+        local stName = "key"
+        -- 【r27.169】样式名优先 mKey.getStyle()（权威），回退静态解析 fk.style
+        if k.refl and k.refl.style and k.refl.style ~= "" then stName = k.refl.style
+        elseif fk and fk.style and fk.style ~= "" then stName = fk.style end
+        -- 【r27.169】事件原文优先 mKey.getRawEvent()（解决"事件都没有"），回退静态解析/kbdEdits
+        local reflEv = (k.refl and k.refl.ev) or {}
+        local clickEv = (path and kbdEdits[path .. ".click"]) or reflEv.click or (fk and fk.click) or nil
+        skel.keys[i] = {
+            x = k.x, y = k.y, w = k.w, h = k.h,
+            text = k.text, corners = k.corners or {},
+            path = path, fk = fk, stName = stName, refl = k.refl,
+            click = clickEv,
+            clickEdited = (path and kbdEdits[path .. ".click"]) or nil,
+            labelEdited = (path and kbdEdits[path .. ".label"]) or nil,  -- r27.173 显示文字覆盖，主文字即时更新
+            mainSize = k.mainSize, mainColor = k.mainColor, bgColor = k.bgColor,  -- 真机反射样式
+            rootRect = k.rootRect,  -- r27.170 keyRoot矩形，背景边距用
+        }
+    end
+    return skel
+end
+
+-- 自绘单个视图键：背景走 makeKeyBackground（真机校准），文字/角标用 channelField 取样式
+-- （styleEdits 覆盖即时生效）。absBg 控制是否画背景（hide_key 跳过）。
+function __drawFlexKey(sk, scale, selIdx, curIdx)
+    local stName = sk.stName or "key"
+    local kv = FrameLayout(activity)
+    local wpx = math.max(dp(2), math.floor(sk.w * scale))
+    local hpx = math.max(dp(2), math.floor(sk.h * scale))
+    kv.setLayoutParams(FrameLayout.LayoutParams(wpx, hpx))
+    local function fld(k) return channelField(stName, "", k) end
+    local hide = fld("show") == false or stName == "hide_key"
+    if not hide then
+        -- 【r27.168】背景色优先真机反射值，保证按键颜色与真机一致
+        local bg = type(sk.bgColor) == "number" and sk.bgColor or fld("background")
+        local drawable = makeKeyBackground(stName, bg,
+            tonumber(fld("corner_radius")) or 0, fld("stroke_width"), fld("stroke_color"))
+        -- 【r27.170 边距修复】真机背景画在 keyRoot 上，keyRoot 相对 KeyView 有
+        -- margins(elevation/3)。反射到 rootRect 就把背景内缩到该区域，复刻按键间隙；
+        -- 反射失败则退回铺满（与旧版一致）。主文字/角标仍按 KeyView 绝对坐标定位不变。
+        local rr = sk.rootRect
+        if rr and rr.w > 0 and rr.h > 0 then
+            local bgLp = FrameLayout.LayoutParams(
+                math.max(dp(2), math.floor(rr.w * scale)),
+                math.max(dp(2), math.floor(rr.h * scale)))
+            bgLp.gravity = bitOr(Gravity.TOP, Gravity.LEFT)
+            bgLp.setMargins(math.floor((rr.x or 0) * scale), math.floor((rr.y or 0) * scale), 0, 0)
+            local bgView = FrameLayout(activity)
+            bgView.setLayoutParams(bgLp)
+            bgView.setBackgroundDrawable(drawable)
+            kv.addView(bgView)
+        else
+            kv.setBackgroundDrawable(drawable)
+        end
+    end
+    -- 【r27.168 主文字】直接画真机 View 的实际文字（唯一一份），杜绝"click 显示两个"。
+    -- 【r27.173】优先级：用户改的显示文字(labelEdited) > click 事件编辑解析 > 反射 sk.text。
+    --   abs/flex 改 label 后即时反映到预览（此前只画反射值，改了不更新）。
+    local clickText = sk.text
+    if sk.clickEdited and sk.clickEdited ~= "" then
+        local et = resolveEventLabel(sk.clickEdited)
+        if et and et ~= "" then clickText = et end
+    end
+    if sk.labelEdited and sk.labelEdited ~= "" then clickText = sk.labelEdited end
+    if clickText and clickText ~= "" and not hide then
+        -- 字号/颜色优先真机反射值（px→sp 由 getTextSize/px 直接设），fallback 样式表
+        local tc = sk.mainColor
+        if type(tc) ~= "number" then tc = fld("text_color") end
+        if type(tc) ~= "number" then tc = 0xFF000000 end
+        local tv = TextView(activity)
+        tv.setText(tostring(clickText))
+        tv.setTextColor(tc)
+        if type(sk.mainSize) == "number" and sk.mainSize > 0 then
+            pcall(function() tv.setTextSize(0, sk.mainSize) end)  -- 0=COMPLEX_UNIT_PX，真机 getTextSize 是 px
+        else
+            tv.setTextSize(tonumber(fld("text_size")) or 18)
+        end
+        tv.setGravity(Gravity.CENTER)
+        tv.setLayoutParams(FrameLayout.LayoutParams(-1, -1))
+        kv.addView(tv)
+    end
+    -- 【r27.168 角标】真机 View 自带文字+相对坐标+真实字号/色（反射）；通道仅用于编辑映射。
+    --   字号/色 100% 用真机值 → 与真机一致；fallback 才走样式表通道派生。
+    local dirToCh = { swipe_up="hint.up", swipe_down="hint.down",
+        swipe_left="hint.left", swipe_right="hint.right", long_click="long_click", click="hint" }
+    for _, c in ipairs(sk.corners or {}) do
+        -- 【r27.169 双保险】角标与主文字同名 → 跳过，杜绝"click 画两个"
+        if c.text and c.text ~= "" and not (clickText and c.text == clickText and c.dir == "swipe_down") then
+            local chPath = dirToCh[c.dir] or "hint"
+            local function cf(k) return channelField(stName, chPath, k) end
+            local ic = c.textColor
+            if type(ic) ~= "number" then ic = cf("text_color") end
+            if type(ic) ~= "number" then ic = 0x99FFFFFF end
+            local ctv = TextView(activity)
+            ctv.setText(tostring(c.text)); ctv.setTextColor(ic)
+            if type(c.textSize) == "number" and c.textSize > 0 then
+                pcall(function() ctv.setTextSize(0, c.textSize) end)
+            else
+                ctv.setTextSize(tonumber(cf("text_size")) or 8)
+            end
+            -- 【r27.170 角标偏下修复】真机角标是 TightTextView：构造时
+            -- setIncludeFontPadding(false)，view 高度经紧凑测量，onDraw 文字按
+            -- "view中心 - bounds.top/2" 居中绘制。普通 TextView 默认 includeFontPadding
+            -- 会多出顶部/底部字体留白 → 文字视觉偏下。这里对齐真机：关 fontPadding +
+            -- 固定真机紧凑高度(c.h) + 垂直居中，使基线与真机一致。
+            pcall(function() ctv.setIncludeFontPadding(false) end)
+            local aH = (type(c.h) == "number" and c.h > 0) and math.max(dp(2), math.floor(c.h * scale)) or -2
+            local clp = FrameLayout.LayoutParams(-2, aH)
+            clp.gravity = bitOr(Gravity.TOP, Gravity.LEFT)
+            clp.setMargins(math.floor((c.x or 0) * scale), math.floor((c.y or 0) * scale), 0, 0)
+            ctv.setLayoutParams(clp)
+            pcall(function() ctv.setGravity(Gravity.CENTER_VERTICAL) end)
+            kv.addView(ctv)
+        end
+    end
+    -- 选中高亮（淡色填充；r27.170 用最上层覆盖，避免被 keyRoot 背景层盖住）
+    if selIdx == curIdx then
+        local hlView = FrameLayout(activity)
+        hlView.setLayoutParams(FrameLayout.LayoutParams(-1, -1))
+        local hl = GradientDrawable(); hl.setColor(0x3330C190)
+        hlView.setBackgroundDrawable(hl)
+        kv.addView(hlView)
+    end
+    return kv
+end
+
+-- 渲染整个视图骨架到 previewBox：按绝对坐标定位每个键，整体按 kbW→预览宽等比缩放。
+function __renderViewSkeleton()
+    -- 【r27.171 切键盘时序】真机 View 还没重建到目标键盘时，禁止拿旧 View 取数
+    -- （否则 flex/abs 键位与旧 View 坐标错配 → 错乱预览）。返回 false 让上层延迟重试。
+    if not __viewMatchesTarget() then
+        if not _G.__viewMismatchLogged then
+            _G.__viewMismatchLogged = true
+            pcall(function() logErr("VIEWWAIT",
+                "真机键盘View未跟上目标(" .. tostring(_G.__viewTargetKind or "?") ..
+                ")，当前类=" .. tostring(_G.__lastKbdViewClass) .. "，暂缓取数") end)
+        end
+        return false
+    end
+    _G.__viewMismatchLogged = nil
+    local skel = __buildViewSkeleton()
+    if not skel or #skel.keys == 0 then return false end
+    local pw = previewBox.getWidth() - previewBox.getPaddingLeft() - previewBox.getPaddingRight()
+    if not pw or pw <= 0 then return false end
+    local pvH = previewBox.getHeight()
+
+    -- 【r27.175】视图模式（数字九宫格 flex / abs）预览补上候选栏 + 工具栏，
+    -- 与静态渲染保持一致。此前只画按键 host，缺这两条。构建用 pcall 兜底：
+    -- 视图模式未必有桥接文字快照，某条构建失败也不能拖垮整个按键区（降级为不显示该条）。
+    local cdRow, tbRow = nil, nil
+    pcall(function() cdRow = showCandidateFlag and buildCandidatePreview(pw) or nil end)
+    pcall(function() tbRow = buildToolbarPreview(pw) or nil end)
+    local kbScale = keyboardHeightScale()
+    local cdScale = math.min(1, kbScale)
+    local cdH = cdRow and dp((tonumber(getValue("candidate.height")) or 44) * cdScale) or 0
+    local gapRaw = getValue("toolbar.elevation")
+    local gapDp = tonumber(gapRaw) or tonumber(tostring(gapRaw or ""):match("[-%d%.]+")) or 2
+    local tbH = 0
+    if tbRow then
+        tbH = tonumber(TB_PREVIEW_H) or 0
+        if tbH <= 0 then tbH = dp(tonumber(getValue("candidate.height")) or 40) end
+    end
+    -- 与静态渲染同款高度压缩：候选/工具栏合计最多占 45%，超出等比缩，
+    -- 保证按键区不被挤成一条线。
+    local availH = pvH > 0 and math.floor(pvH * 0.95) or 0
+    if availH > 0 then
+        local chrome = cdH + tbH
+        local chromeMax = math.max(0, availH - math.floor(availH * 0.45))
+        if chrome > chromeMax and chrome > 0 then
+            local k = chromeMax / chrome
+            local ncd = math.floor(cdH * k)
+            local ntb = math.floor(tbH * k)
+            if cdRow and cdH > 0 then ncd = math.max(ncd, dp(16)) end
+            if tbRow and tbH > 0 then ntb = math.max(ntb, dp(16)) end
+            cdH, tbH = ncd, ntb
+        end
+    end
+    local keyAvailH = availH > 0 and (availH - cdH - tbH) or 0
+
+    -- 按键区按宽/高双约束等比缩放，三块（候选→工具→按键）都能完整显示。
+    local scale = pw / skel.kbW
+    if keyAvailH > 0 and skel.kbH > 0 then
+        local s2 = keyAvailH / skel.kbH
+        if s2 < scale then scale = s2 end
+    end
+    if scale <= 0 then return false end
+
+    local col = LinearLayout(activity)
+    col.setOrientation(LinearLayout.VERTICAL)
+    local colLp = FrameLayout.LayoutParams(-1, -2)
+    colLp.gravity = Gravity.CENTER
+    col.setLayoutParams(colLp)
+    if cdRow and cdH > 0 then
+        col.addView(cdRow, LinearLayout.LayoutParams(-1, cdH))
+    end
+    if tbRow and tbH > 0 then
+        local innerH = math.max(dp(8), tbH - dp(gapDp))
+        local tbLp = LinearLayout.LayoutParams(-1, innerH)
+        tbLp.bottomMargin = dp(gapDp)
+        col.addView(tbRow, tbLp)
+    end
+
+    local host = FrameLayout(activity)
+    local keyH = math.max(dp(2), math.floor(skel.kbH * scale))
+    host.setLayoutParams(LinearLayout.LayoutParams(-1, keyH))
+    -- 【r27.176】视图模式补键盘背景（此前只有按键、没有底图）：
+    --   keyboard.background 画在按键区 host 上（与静态渲染 kb 容器一致），
+    --   数字颜色用 areaDrawable、图片用 BitmapDrawable 拉伸铺满。
+    local kbg = getValue("keyboard.background")
+    if type(kbg) == "string" then
+        local p = findImage(kbg)
+        if p then pcall(function()
+            local bmp = decodeImage(p, pw, keyH)
+            if bmp then host.setBackgroundDrawable(BitmapDrawable(activity.getResources(), bmp)) end
+        end) end
+    elseif type(kbg) == "number" then
+        pcall(function() host.setBackgroundDrawable(areaDrawable("keyboard", kbg)) end)
+    end
+    for i, sk in ipairs(skel.keys) do
+        local v = __drawFlexKey(sk, scale, i, _G.__viewSelIdx or -1)
+        local lp = v.getLayoutParams()
+        pcall(function() lp.setMargins(math.floor(sk.x * scale), math.floor(sk.y * scale), 0, 0) end)
+        v.setLayoutParams(lp)
+        v.setClickable(true); v.setFocusable(true)
+        local idx = i
+        v.onClick = function()
+            _G.__viewSelIdx = idx
+            pcall(function() __flexKeyEditDialog(idx) end)
+        end
+        host.addView(v)
+    end
+    col.addView(host)
+    -- 【r27.176】主题 background 覆盖整块内容区 col（候选栏+工具栏+按键区），
+    -- 不铺满画布：col 是 WRAP_CONTENT+CENTER，背景贴内容天然合尺寸。
+    --   图片用 Gravity.FILL 拉伸铺满（等价 FIT_XY），数字色用 areaDrawable("",gb)。
+    local gb = getValue("background")
+    if type(gb) == "string" then
+        local p = findImage(gb)
+        if p then pcall(function()
+            local bmp = decodeImage(p, pw, keyH)
+            if bmp then
+                local bd = BitmapDrawable(activity.getResources(), bmp)
+                bd.setGravity(Gravity.FILL)
+                col.setBackgroundDrawable(bd)
+            end
+        end) end
+    elseif type(gb) == "number" then
+        pcall(function() col.setBackgroundDrawable(areaDrawable("", gb)) end)
+    end
+    previewBox.removeAllViews()
+    previewBox.addView(col)
+    _G.__viewSkel = skel
+    return true
+end
+
+-- 视图键事件编辑：复用 CHANNELS 通道，写 kbdEdits[flex路径.通道]，导出时自动写回脚本。
+-- 注意：不能用 local（顶层 local 超限会触发 luaj 加载期 NPE），用全局表。
+__flexChanDefs = {
+    { id="click", name="点击", ev="click" },
+    { id="long_click", name="长按", ev="long_click" },
+    { id="swipe_up", name="上滑", ev="swipe_up" },
+    { id="swipe_down", name="下滑", ev="swipe_down" },
+    { id="swipe_left", name="左滑", ev="swipe_left" },
+    { id="swipe_right", name="右滑", ev="swipe_right" },
+}
+-- 【r27.168】flex 键编辑对齐 rows 键盘：复用同一套 channelEditDialog（通道切换按钮、
+--   事件选择、显示文字、样式分组、应用修改）——通过一个全局 ctx 让 channelEditDialog
+--   把 base 指向 flex 路径，写回 kbdEdits[flex路径.*]，导出时自动变成 flex_box[...] 覆盖行。
+--   __flexCtx.active=true 时：__kbdBase/__flexUnset/ownStyleName 等走 flex 分支。
+__flexCtx = { active = false, path = nil, kdef = nil, stName = "key", reflEv = nil, reflText = nil }
+-- 【r27.169】flex 弹窗回显兜底：从 mKey.getRawEvent() 反射到的各通道事件原文。
+--   kbdEdits/静态解析读不到时用它（解决"按键的事件都没有"）；只在 __flexCtx.active 时生效。
+function __flexEvFallback(field)
+    if not (__flexCtx.active and __flexCtx.reflEv) then return nil end
+    return __flexCtx.reflEv[field]
+end
+function __kbdBase(r, k)
+    if __flexCtx.active and __flexCtx.path then return __flexCtx.path end
+    return "rows." .. tostring(r) .. ".keys." .. tostring(k)
+end
+-- 统一的 unset：flex 用路径，rows 用原 (r,k)
+function __flexUnset(base, r, k, field)
+    if __flexCtx.active then
+        kbdEdits[base .. "." .. field] = "\255UNSET\255"
+        pcall(function() if __flexCtx.kdef then __flexCtx.kdef[field] = nil end end)
+        markDirty(1)
+    else
+        unsetKbdValue(r, k, field)
+    end
+end
+
+function __flexKeyEditDialog(idx)
+    local skel = _G.__viewSkel
+    local sk = skel and skel.keys[idx]
+    if not sk then return end
+    local path = sk.path
+    if not path then
+        toast("该键脚本未解析到路径，无法编辑写回")
+        return
+    end
+    -- 设置 flex 上下文；用 (1,1) 作为占位 r/k（channelEditDialog 里仅用于标题/动作组，flex 无动作组）
+    __flexCtx.active = true
+    __flexCtx.path = path
+    __flexCtx.kdef = sk.fk and sk.fk.key or nil
+    __flexCtx.stName = sk.stName or "key"
+    __flexCtx.reflEv = (sk.refl and sk.refl.ev) or nil   -- r27.169 反射事件原文，供弹窗回显
+    -- 【r27.170】反射真机显示文字，按通道 id 建表，供 resolveDisplayText 对齐 rows 逻辑：
+    --   click→getLabel()；其余通道→getHint(i)/getLongClickLabel()。显式字段为空时回退它。
+    local rt = {}
+    if sk.refl then
+        rt.click = sk.refl.label
+        rt.long_click = sk.refl.longLabel or (sk.refl.hint and sk.refl.hint.long_click)
+        if sk.refl.hint then
+            for _, cid in ipairs({"swipe_up","swipe_down","swipe_left","swipe_right"}) do
+                rt[cid] = sk.refl.hint[cid]
+            end
+        end
+    end
+    __flexCtx.reflText = rt
+    local ok, err = pcall(function()
+        if channelEditDialog then channelEditDialog(1, 1, "click") end
+    end)
+    if not ok then
+        __flexCtx.active = false
+        logErr("FLEXEDIT", tostring(err))
+        toast("编辑框打开失败，已回退")
+    end
+end
+
+-- 判断当前键盘是否应走视图模式。
+-- 【r27.165 关键修复】首要信号改为【真机 getKeyboardView() 的类名】——真机权威、切键盘后
+--   主线程 svc.setKeyboard() 同步重建立刻反映新键盘，完全不受工作室 currentKbdFile/桥接快照
+--   的时序滞后影响。旧版只看 currentKbdFile 脚本：切键盘后该值因 loadTheme 的 prevKbd 保持
+--   逻辑停在切换前的旧键盘(qwerty36)，视图开关没打开 → 走 qwerty36 骨架 → 九宫格错乱；
+--   重开工作室时 currentKbdFile 重新判定为九宫格才正常，正是用户现象的根因。
+function __isViewModeKeyboard()
+    -- ① 【r27.171】目标键盘脚本类型优先：切键盘后真机 View 可能还没重建（键盘没弹出过），
+    --   此时 getKeyboardView() 类名还是旧键盘的；若只看真机类会把新 flex/abs 误判成 rows，
+    --   走静态渲染又抠不到 rows → 错乱。目标脚本是我们主动切换的意图，最权威。
+    local wantKind = __targetViewKind()
+    if wantKind == "flex" or wantKind == "abs" or wantKind == "symbols" then
+        _G.__viewTargetKind = wantKind
+        return true
+    end
+    if wantKind == "rows" then
+        _G.__viewTargetKind = "rows"
+        return false
+    end
+    -- ② 目标脚本读不到类型时，才用真机 View 类名兜底（FlexboxKeyboardView → 视图截图）
+    local Svc
+    if pcall(function() Svc = luajava.bindClass("com.osfans.trime.TrimeService") end) and Svc then
+        local cls = nil
+        pcall(function()
+            local inst = Svc.getInstance()
+            local kv = inst and inst.getKeyboardView() or nil
+            if kv then local c = kv.getClass(); cls = c and c.getSimpleName() or nil end
+        end)
+        if cls then
+            local s = tostring(cls)
+            _G.__lastKbdViewClass = s   -- 诊断用（不污染 errLog）：记录真机键盘 View 类
+            if s:find("Flexbox", 1, true) then return true end      -- flexbox 布局 → 视图截图
+            if s:find("RowKeyboard", 1, true) then return false end -- 常规 rows 键盘 → 原渲染
+        end
+    end
+    -- ② 回退：读不到真机类时，用 currentKbdFile 脚本字面量判断（旧逻辑兜底）
+    if not currentKbdFile or not themeDir then return false end
+    local path = themeDir .. "/keyboards/" .. tostring(currentKbdFile)
+    local src = readFileHead(path, 65536)
+    if not src then return false end
+    local clean = stripLuaComments(src)
+    if clean:find("flex_box%s*=%s*{", 1) then return true end
+    if not clean:find("rows%s*=%s*{", 1) then return true end
+    return false
+end
+
+-- 【r27.171 切键盘时序】判断当前目标键盘脚本期望的真机 View 类型。
+-- 真机 InputView.setKeyboard 按脚本顶层字段决定建哪种 View（见真机源码）：
+--   flex_box={...} → FlexboxKeyboardView；keys={...}(abs) → AbsKeyboardView；
+--   rows={...} → RowKeyboardView；key_maps={...} → SymbolsKeyboardView。
+-- 切键盘后若真机 View 还没重建，getKeyboardView() 返回的仍是旧键盘的 View，
+-- 此时拿它取数会画出错乱骨架。用本函数给出"期望类名关键字"做匹配校验。
+function __targetViewKind()
+    if not currentKbdFile or not themeDir then return nil, nil end
+    local path = themeDir .. "/keyboards/" .. tostring(currentKbdFile)
+    local src = readFileHead(path, 131072)
+    if not src then return nil, nil end
+    local clean = stripLuaComments(src)
+    -- 顺序必须与真机 InputView 一致，且 rows 要先于 keys 判断：
+    -- rows 键盘每行内部也有 `keys = {`，若先判 keys 会把所有 rows 键盘误判成 abs。
+    -- 真机：flex_box→Flexbox；key_maps→Symbols；rows→Row；仅 keys(无rows)→Abs。
+    if clean:find("flex_box%s*=%s*{", 1) then return "flex", "Flexbox" end
+    if clean:find("key_maps%s*=%s*{", 1) then return "symbols", "Symbols" end
+    if clean:find("rows%s*=%s*{", 1) then return "rows", "RowKeyboard" end
+    -- keys 必须是【顶层】赋值（行首无缩进）才算 abs；行内 `keys = {` 是 rows 的字段
+    if clean:find("\n%s*keys%s*=%s*{", 1) or clean:find("^%s*keys%s*=%s*{", 1) then
+        return "abs", "Abs"
+    end
+    return nil, nil
+end
+
+-- 【r27.171】真机 View 是否已是目标键盘（可安全取数）。
+-- 返回 true=匹配；false=真机还停留在旧键盘（未弹出过/未重建），此时禁止取数。
+-- 判据：真机 View 类名关键字 == 目标期望关键字；读不到真机类时按"不确定"放行（避免卡死）。
+function __viewMatchesTarget()
+    local wantKind, wantCls = __targetViewKind()
+    local Svc
+    if not pcall(function() Svc = luajava.bindClass("com.osfans.trime.TrimeService") end) or not Svc then
+        return true   -- 无法判定，放行（交给旧逻辑/降级）
+    end
+    local cls = nil
+    pcall(function()
+        local inst = Svc.getInstance()
+        local kv = inst and inst.getKeyboardView() or nil
+        if kv then local c = kv.getClass(); cls = c and c.getSimpleName() or nil end
+    end)
+    if not cls then return true end   -- 真机还没 View，放行让上层走静态/降级
+    local s = tostring(cls)
+    _G.__lastKbdViewClass = s
+    if not wantCls then return true end  -- 目标类型未知，放行
+    if s:find(wantCls, 1, true) then return true end
+    -- rows 与 abs 都可能是 RowKeyboardView 系；abs 脚本建 AbsKeyboardView，
+    -- 但某些版本 key 表在 RowKeyboardView 里也能渲染，这里用宽松匹配：
+    -- 期望 rows 时见到任何已知键盘 View 都算"已就绪"，只有 flex/abs 严格校验
+    if wantKind == "rows" and (s:find("Keyboard", 1, true) ~= nil) then return true end
+    return false
+end
+
+-- ===== r27.169 反射真机 KeyView 的私有 mKey（com.osfans.trime.Key）权威取数 =====
+-- 真机源码 KeyView.java:69 `private Key mKey`，Key.java 提供权威 getter：
+--   getLabel()=主文字（唯一一份，杜绝 r27.168 "click 画两个"）
+--   getRawEvent(i).getRawText()=第 i 通道事件原文（KeyEventType.ordinal: 0=click,1=long_click,
+--       2=swipe_left,3=swipe_right,4=swipe_up,5=swipe_down）——解决"事件都没有"
+--   getHint()/getHint(i)=角标文字；getStyle()=样式名；getLongClickLabel()=长按文字。
+-- mKeyStyle（KeyView.java:65 private KeyStyle mKeyStyle）提供 getBackgroundColor()/getTextColor()/
+--   getTextSize() 权威颜色字号——解决"按键颜色不对"。
+-- 全部点号调用 + pcall；任一步失败返回 nil，调用方安全回退 r27.168 的 View 文字取数。
+-- 全局函数，函数体内 local 不占主 chunk local 槽（顶层 local 必须保持 175）。
+__REFLECT_FAIL_LOG = false
+function __reflectMKey(keyView)
+    if not keyView then return nil end
+    local function getPrivateField(obj, name)
+        local f = nil
+        pcall(function()
+            local c = obj.getClass()
+            f = c.getDeclaredField(name)
+            if f then f.setAccessible(true) end
+        end)
+        return f
+    end
+    -- ① 取 mKey(Key)
+    local mKey = nil
+    pcall(function()
+        local f = getPrivateField(keyView, "mKey")
+        if f then mKey = f.get(keyView) end
+    end)
+    if not mKey then
+        if not __REFLECT_FAIL_LOG then
+            __REFLECT_FAIL_LOG = true
+            pcall(function() logErr("MKEY", "反射 mKey 失败，回退 View 取数") end)
+        end
+        return nil
+    end
+    local out = { ok = true, ev = {}, hint = {} }
+    -- 主文字（唯一权威）
+    pcall(function() local s = mKey.getLabel(); if s and s ~= "" then out.label = tostring(s) end end)
+    -- 样式名（权威，回退 fk.style）
+    pcall(function() local s = mKey.getStyle(); if s and s ~= "" then out.style = tostring(s) end end)
+    -- 长按显示文字
+    pcall(function() local s = mKey.getLongClickLabel(); if s and s ~= "" then out.longLabel = tostring(s) end end)
+    -- 各通道事件原文：KeyEventType.ordinal 0..5
+    local chanIdx = { click=0, long_click=1, swipe_left=2, swipe_right=3, swipe_up=4, swipe_down=5 }
+    for ch, idx in pairs(chanIdx) do
+        pcall(function()
+            local ev = mKey.getRawEvent(idx)
+            if ev then
+                local raw = ev.getRawText()
+                if raw and raw ~= "" then out.ev[ch] = tostring(raw) end
+            end
+        end)
+    end
+    -- getRawEvent(0) 通常即 click；若空则用 getClick().getRawText() 兜底
+    if not out.ev.click then
+        pcall(function()
+            local e = mKey.getClick()
+            if e then local r = e.getRawText(); if r and r ~= "" then out.ev.click = tostring(r) end end
+        end)
+    end
+    -- 【一次性成功日志】证明反射链路可用 + 拿到的数据（用户测试后反馈即可确认）
+    if not __REFLECT_OK_LOG then
+        __REFLECT_OK_LOG = true
+        pcall(function()
+            logErr("MKEY-OK", "反射mKey成功: label=" .. tostring(out.label) ..
+                " style=" .. tostring(out.style) .. " click=" .. tostring(out.ev.click) ..
+                " long=" .. tostring(out.ev.long_click) .. " up=" .. tostring(out.ev.swipe_up))
+        end)
+    end
+    -- 各通道角标文字：getHint()=click 底部 hint；getHint(i)=方向滑动 hint
+    pcall(function() local s = mKey.getHint(); if s and s ~= "" then out.hint.click = tostring(s) end end)
+    for ch, idx in pairs(chanIdx) do
+        if ch ~= "click" then
+            pcall(function() local s = mKey.getHint(idx); if s and s ~= "" then out.hint[ch] = tostring(s) end end)
+        end
+    end
+    -- ② 取 mKeyStyle → 权威背景色/文字色/字号
+    pcall(function()
+        local f = getPrivateField(keyView, "mKeyStyle")
+        if not f then return end
+        local ks = f.get(keyView)
+        if not ks then return end
+        pcall(function() local c = ks.getBackgroundColor(); if type(c) == "number" then out.bgColor = c end end)
+        pcall(function() local c = ks.getTextColor();      if type(c) == "number" then out.textColor = c end end)
+        pcall(function() local z = ks.getTextSize();       if type(z) == "number" then out.textSize = z end end)
+    end)
+    -- ③ 【r27.170】反射 keyRoot 矩形（真机背景实际绘制区域）：
+    --   真机 KeyView 背景画在 keyRoot 上，keyRoot 相对 KeyView 有 margins（elevation/3），
+    --   自绘铺满整个 KeyView 会丢失按键间隙 → 边距不对。拿 keyRoot 的 (left,top,w,h) 复刻。
+    pcall(function()
+        local f = getPrivateField(keyView, "keyRoot")
+        if not f then return end
+        local kr = f.get(keyView)
+        if not kr then return end
+        local l, t, w, h = 0, 0, 0, 0
+        pcall(function() l = kr.getLeft() end)
+        pcall(function() t = kr.getTop() end)
+        pcall(function() w = kr.getWidth() end)
+        pcall(function() h = kr.getHeight() end)
+        if type(w) == "number" and type(h) == "number" and w > 0 and h > 0 then
+            out.root = { x = l, y = t, w = w, h = h }
+        end
+    end)
+    return out
+end
+
+-- 从真机键盘 View 树提取键数据：遍历 KeyView，取主 TextView 文字 + 相对坐标，
+-- 子 TightTextView 作为角标（按相对位置判断上/下/右）。鸭子类型 + 点号调用 + pcall。
+function __grabViewKeys()
+    local keys = {}
+    local Svc
+    if not pcall(function() Svc = luajava.bindClass("com.osfans.trime.TrimeService") end) or not Svc then
+        return keys
+    end
+    local kv = nil
+    pcall(function()
+        local inst = Svc.getInstance()
+        if inst then kv = inst.getKeyboardView() end
+    end)
+    if not kv then return keys end
+    local function clsName(v)
+        local n = "View"
+        pcall(function()
+            local c = v.getClass()
+            if c then local s = c.getSimpleName(); if s then n = tostring(s) end end
+        end)
+        return n
+    end
+    local function txtOf(v)
+        local s = nil
+        pcall(function() if v.getText then local c = v.getText(); if c then s = tostring(c) end end end)
+        return s
+    end
+    local function rect(v)
+        local l, t, w, h = 0, 0, 0, 0
+        pcall(function() l = v.getLeft() end)
+        pcall(function() t = v.getTop() end)
+        pcall(function() w = v.getWidth() end)
+        pcall(function() h = v.getHeight() end)
+        -- 【r27.170】补 translationX/Y：真机角标 setTranslationX/Y(offset_x/offset_y)，
+        -- getLeft/getTop 不含 offset，漏读会让 hint/long_click 视觉位置偏下/偏移。
+        local tx, ty = 0, 0
+        pcall(function() if v.getTranslationX then local z = v.getTranslationX(); if type(z) == "number" then tx = z end end end)
+        pcall(function() if v.getTranslationY then local z = v.getTranslationY(); if type(z) == "number" then ty = z end end end)
+        if type(tx) == "number" then l = l + tx end
+        if type(ty) == "number" then t = t + ty end
+        return l, t, w, h
+    end
+    -- 【r27.166 修复】递归收集某 View 子树内所有有文字的后代，坐标累加父偏移转成
+    -- 相对键盘根 view 的绝对坐标（截图以根 view 为原点 draw）。文字在 KeyView→FrameLayout→
+    -- TextView/TightTextView，必须递归拿，直接子只有 FrameLayout 没有文字。
+    local function collectTexts(v, ox, oy, out)
+        if not v then return end
+        local l, t, w, h = rect(v)
+        local ax, ay = ox + l, oy + t
+        local s = txtOf(v)
+        if s and s ~= "" then
+            -- 【r27.168】反射读真机 TextView 的真实字号(px)/文字色——自绘时直接用，
+            -- 100% 对齐真机，不再靠样式表继承链猜（stName 用事件名导致颜色/字号全错）。
+            local tsz, tcol, tcls = nil, nil, clsName(v)
+            pcall(function()
+                if v.getTextSize then local z = v.getTextSize(); if type(z) == "number" then tsz = z end end
+            end)
+            pcall(function()
+                if v.getCurrentTextColor then local c = v.getCurrentTextColor(); if type(c) == "number" then tcol = c end end
+            end)
+            out[#out + 1] = { text = s, x = ax, y = ay, w = w, h = h,
+                textSize = tsz, textColor = tcol, cls = tcls,
+                tight = (tcls:find("Tight", 1, true) ~= nil) }
+        end
+        local n = 0
+        pcall(function() n = v.getChildCount() or 0 end)
+        if n > 0 then
+            for i = 0, n - 1 do
+                local c = nil
+                pcall(function() c = v.getChildAt(i) end)
+                if c then collectTexts(c, ax, ay, out) end
+            end
+        end
+    end
+    -- walk 带父容器累计偏移 (ox,oy)：KeyView.getLeft/getTop 是相对直接父的，
+    -- 必须累加所有祖先偏移才是相对截图的坐标，否则覆盖层全堆左上角 → 点击错位/无反应。
+    local function walk(v, depth, ox, oy)
+        if not v or depth > 14 then return end
+        local cn = clsName(v)
+        local l, t, w, h = rect(v)
+        local ax, ay = ox + l, oy + t
+        if cn:find("Key", 1, true) and not cn:find("board", 1, true) then
+            if w > 0 and h > 0 then
+                -- 【r27.169】反射 mKey 权威数据（主文字/各通道事件/样式/颜色），失败回退 View 文字
+                local refl = __reflectMKey(v)
+                local texts = {}
+                collectTexts(v, ox, oy, texts)   -- 从 KeyView 自身起，传父偏移避免重复累加
+                -- 【r27.169】背景色优先 mKeyStyle.getBackgroundColor()（权威），回退 drawable.getColor()
+                local keyBg = nil
+                if refl and type(refl.bgColor) == "number" then keyBg = refl.bgColor end
+                if not keyBg then
+                    pcall(function()
+                        local bg = v.getBackground and v.getBackground() or nil
+                        if bg and bg.getColor then local c = bg.getColor(); if type(c) == "number" then keyBg = c end end
+                    end)
+                end
+                -- 【r27.169】mKey.getLabel() 是唯一权威主文字；先定下来，角标里同名的一律丢弃
+                local mainLabel = refl and refl.label or nil
+                local label, corners, keys_textStyle = nil, {}, nil
+                for _, tp in ipairs(texts) do
+                    -- 相对键容器中心的方位：中间=主标签，上=上滑，下=下滑，左右=横滑
+                    local relY = (tp.y + tp.h / 2) - (ay + h / 2)
+                    local relX = (tp.x + tp.w / 2) - (ax + w / 2)
+                    if label == nil and math.abs(relY) < h * 0.35 and math.abs(relX) < w * 0.6
+                        and not tp.tight then
+                        -- 主标签优先取非 TightTextView 且居中的（真机主文字是普通 TextView）
+                        label = tp.text
+                        keys_textStyle = { size = tp.textSize, color = tp.textColor }
+                    elseif label == nil and math.abs(relY) < h * 0.35 and math.abs(relX) < w * 0.6 then
+                        -- 万一主文字是 Tight，也接受为真机主文字（避免 click 缺失）
+                        label = tp.text
+                        keys_textStyle = { size = tp.textSize, color = tp.textColor }
+                    else
+                        local dir = "swipe_up"
+                        if relY > h * 0.2 then dir = "swipe_down"
+                        elseif relX > w * 0.2 then dir = "swipe_right"
+                        elseif relX < -w * 0.2 then dir = "swipe_left" end
+                        -- 【r27.169】角标文字用 View 反射的真机实际值（每个 TightTextView 本来就是
+                        --   真机绘制的权威值）。注意不能用 mKey.getHint(单个通道) 按 dir 覆盖——
+                        --   同方向可能有两个角标(顶部 long_click+swipe_up)，覆盖会画成同一个→重复。
+                        local ctext = tp.text
+                        -- 【r27.169】杜绝"click 画两个"：角标文字与主文字(唯一权威 label)相同 → 丢弃
+                        if not (mainLabel and ctext == mainLabel) then
+                            corners[#corners + 1] = { dir = dir, text = ctext,
+                                x = tp.x - ax, y = tp.y - ay, w = tp.w, h = tp.h,
+                                textSize = tp.textSize, textColor = tp.textColor }
+                        end
+                    end
+                end
+                -- 【r27.169】主文字优先 mKey.getLabel()——唯一权威，杜绝"click 画两个"
+                if refl and refl.label and refl.label ~= "" then label = refl.label end
+                -- 主文字颜色：View 反射 getCurrentTextColor() 最权威（含实际显示态），mKeyStyle 仅兜底
+                local mainColor = keys_textStyle and keys_textStyle.color
+                local mainSize = keys_textStyle and keys_textStyle.size
+                if not mainColor and refl and type(refl.textColor) == "number" then mainColor = refl.textColor end
+                -- 字号只用 View 反射的 px 值：mKeyStyle.getTextSize() 是 dp 单位，不能当 px 传给 setTextSize(0,..)
+                keys[#keys + 1] = { text = label, x = ax, y = ay, w = w, h = h,
+                    corners = corners, mainSize = mainSize,
+                    mainColor = mainColor, bgColor = keyBg, refl = refl,
+                    rootRect = refl and refl.root or nil }  -- r27.170 keyRoot矩形(边距)
+                keys_textStyle = nil
+            end
+            return   -- 键内部不再往下递归，避免子 TextView 被当新键
+        end
+        local n = 0
+        pcall(function() n = v.getChildCount() or 0 end)
+        if n > 0 then
+            for i = 0, n - 1 do
+                local c = nil
+                pcall(function() c = v.getChildAt(i) end)
+                if c then walk(c, depth + 1, ax, ay) end
+            end
+        end
+    end
+    pcall(walk, kv, 0, 0, 0)
+    _G.__viewKeyCount = #keys
+    return keys
+end
+
+-- 截真机键盘画面成 Bitmap（主线程调用；View.draw 只读，不动 parent）。
+function __grabViewBitmap()
+    local bmp = nil
+    local Svc
+    if not pcall(function() Svc = luajava.bindClass("com.osfans.trime.TrimeService") end) or not Svc then
+        return nil
+    end
+    pcall(function()
+        local inst = Svc.getInstance()
+        local kv = inst and inst.getKeyboardView() or nil
+        if not kv then return end
+        local w, h = kv.getWidth(), kv.getHeight()
+        if not w or not h or w <= 0 or h <= 0 then return end
+        local BM = luajava.bindClass("android.graphics.Bitmap")
+        local CV = luajava.bindClass("android.graphics.Canvas")
+        local b = BM.createBitmap(w, h, BM.Config.ARGB_8888)
+        local cv = CV(b)
+        kv.draw(cv)
+        bmp = b
+    end)
+    return bmp
+end
+
+-- 在截图上叠透明点击区：真机键坐标 → FIT_CENTER 后的预览框坐标。
+-- 点中键弹提示（显示该键文字/方位），为后续精确写回做准备。全部全局函数。
+function __addViewClickOverlay()
+    if not __viewBmp or not __viewKeys or #__viewKeys == 0 then return end
+    local bw, bh = __viewBmp.getWidth(), __viewBmp.getHeight()
+    local pw, ph = previewBox.getWidth(), previewBox.getHeight()
+    if not bw or not bh or bw <= 0 or bh <= 0 or not pw or not ph or pw <= 0 or ph <= 0 then return end
+    local scale = math.min(pw / bw, ph / bh)   -- FIT_CENTER
+    if scale <= 0 then return end
+    local offX = (pw - bw * scale) / 2
+    local offY = (ph - bh * scale) / 2
+    for i, k in ipairs(__viewKeys) do
+        local x = math.floor(offX + k.x * scale)
+        local y = math.floor(offY + k.y * scale)
+        local w = math.max(dp(2), math.floor(k.w * scale))
+        local h = math.max(dp(2), math.floor(k.h * scale))
+        local hit = FrameLayout(activity)
+        hit.setLayoutParams(FrameLayout.LayoutParams(w, h))
+        -- 【r27.166】全透明背景默认不接收触摸：显式设可点击/可聚焦，否则点键无反应。
+        hit.setClickable(true)
+        hit.setFocusable(true)
+        hit.setBackgroundColor(0x00000001)   -- alpha=1，肉眼全透明但可接收点击
+        local idx = i
+        hit.onClick = function()
+            local kk = __viewKeys and __viewKeys[idx] or nil
+            if not kk then return end
+            local corners = {}
+            for _, c in ipairs(kk.corners or {}) do
+                corners[#corners + 1] = c.dir .. "=" .. tostring(c.text)
+            end
+            toast("视图键#" .. idx .. "：" .. tostring(kk.text or "") ..
+                (#corners > 0 and (" [" .. table.concat(corners, " ") .. "]") or ""))
+            pcall(function() logErr("VIEWKEY", idx .. " text=" .. tostring(kk.text) ..
+                " xy=" .. kk.x .. "," .. kk.y .. " " .. kk.w .. "x" .. kk.h ..
+                " corners=" .. table.concat(corners, "|")) end)
+        end
+        -- FrameLayout.LayoutParams 定位：用 setMargins
+        local lp = hit.getLayoutParams()
+        pcall(function() lp.setMargins(x, y, 0, 0) end)
+        hit.setLayoutParams(lp)
+        previewBox.addView(hit)
+    end
+end
+
 function renderPreviewImpl()
+    -- 【r27.167 视图编辑模式】flex_box/动态布局键盘：优先【自绘可编辑骨架】——
+    --   从真机 View 取绝对坐标/文字/角标 + 静态解析 flex_box 路径 + 套主题样式自绘。
+    --   改样式/事件后重渲染即时生效（截图做不到）。自绘失败才降级静态截图，再失败走原渲染。
+    if type(activityDead) ~= "function" or not activityDead() then
+        local vm = false
+        pcall(function() vm = __isViewModeKeyboard() end)
+        if vm then
+            local drawn = false
+            pcall(function() drawn = __renderViewSkeleton() == true end)
+            if drawn then
+                if not _G.__viewModeLogged then
+                    _G.__viewModeLogged = true
+                    pcall(function() logErr("VIEWMODE",
+                        "视图编辑模式已启用(自绘)：真机类=" .. tostring(_G.__lastKbdViewClass)
+                        .. " 键=" .. tostring((_G.__viewSkel and #_G.__viewSkel.keys) or 0)
+                        .. " flex路径=" .. tostring(#(__flexKeyList or {}))) end)
+                end
+                return
+            end
+            -- 自绘失败 → 降级静态截图（保真，但不可编辑/不即时）
+            pcall(function()
+                previewBox.removeAllViews()
+                __viewBmp = __grabViewBitmap()
+                __viewKeys = __grabViewKeys()
+                if __viewBmp then
+                    local iv = ImageView(activity)
+                    iv.setImageBitmap(__viewBmp)
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER)
+                    iv.setLayoutParams(FrameLayout.LayoutParams(-1, -1))
+                    previewBox.addView(iv)
+                    __addViewClickOverlay()
+                    if not _G.__viewModeLogged then
+                        _G.__viewModeLogged = true
+                        pcall(function() logErr("VIEWMODE",
+                            "视图截图降级：真机类=" .. tostring(_G.__lastKbdViewClass)
+                            .. " 截图=" .. __viewBmp.getWidth() .. "x" .. __viewBmp.getHeight()
+                            .. " 提取键=" .. tostring(__viewKeyCount or 0)) end)
+                    end
+                end
+            end)
+            if __viewBmp then return end
+            -- 截图也失败：落到下方原渲染兜底
+        end
+    end
     resetGlyphBudget()          -- 每次渲染重置字形探测预算，防止累积耗尽
     -- 内容源命中计数（供启动 [SRC] 状态行展示；轻量、无 JNI 开销）
     _G.__kbdDiag = { rendered = 0, ltHit = 0, cornerWithXY = 0, scriptMasked = 0 }
@@ -4414,9 +5428,36 @@ end
 -- 对象（type=="userdata"），绝不能用 type(et) 守卫。
 function addTextWatcher(et, watcher)
     if et == nil then return end
-    local okWatch = pcall(function() et.addTextChangedListener(watcher) end)
+    -- 【r27.212】根治"查找时软键盘隐藏导致整个工具退出"：
+    -- TextWatcher 回调是 Java(主线程)→Lua 边界，回调里任何逃逸的 Lua 异常都会冒泡到
+    -- Java 层，被 AndroLua 当作未捕获异常直接结束整个 Activity（不是关弹窗，是整个退出）。
+    -- 中文输入法组字/软键盘隐藏时会反复改写文本、密集触发 afterTextChanged，正是异常高发时机。
+    -- 这里在统一入口把三个回调全部用 pcall 包一层：异常只落盘日志、绝不外抛，工具不退出。
+    local function guard(k, fn)
+        if type(fn) ~= "function" then return nil end
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                pcall(function()
+                    local f = io.open("/sdcard/Download/主题工作室_监听器错误.txt", "a")
+                    if f then
+                        f:write("\n===== " .. os.date("%m-%d %H:%M:%S")
+                            .. " TextWatcher." .. tostring(k) .. " =====\n"
+                            .. tostring(err) .. "\n")
+                        f:close()
+                    end
+                end)
+            end
+        end
+    end
+    local safe = {
+        beforeTextChanged = guard("beforeTextChanged", watcher.beforeTextChanged),
+        onTextChanged      = guard("onTextChanged", watcher.onTextChanged),
+        afterTextChanged   = guard("afterTextChanged", watcher.afterTextChanged),
+    }
+    local okWatch = pcall(function() et.addTextChangedListener(safe) end)
     if not okWatch then
-        pcall(function() et.addTextChangedListener(luajava.createProxy("android.text.TextWatcher", watcher)) end)
+        pcall(function() et.addTextChangedListener(luajava.createProxy("android.text.TextWatcher", safe)) end)
     end
 end
 
@@ -4515,13 +5556,18 @@ function listDialog(title, items, cb, opts)
         for t in q:gmatch("%S+") do terms[#terms + 1] = t end
         local out = {}
         for _, v in ipairs(items) do
-            local hay = textOf(v):lower()
-            local hit = true
-            for _, t in ipairs(terms) do
-                -- plain=true：用户输入的 % - ( 等字符按字面匹配，不当 Lua 模式
-                if not hay:find(t, 1, true) then hit = false; break end
+            -- __always 标记项（如切换显示模式）筛选时始终保留，避免筛选后无法切回。
+            if type(v) == "table" and v.__always then
+                out[#out + 1] = v
+            else
+                local hay = textOf(v):lower()
+                local hit = true
+                for _, t in ipairs(terms) do
+                    -- plain=true：用户输入的 % - ( 等字符按字面匹配，不当 Lua 模式
+                    if not hay:find(t, 1, true) then hit = false; break end
+                end
+                if hit then out[#out + 1] = v end
             end
-            if hit then out[#out + 1] = v end
         end
         return out
     end
@@ -4600,6 +5646,19 @@ function gridPickDialog(opts)
     filterEt.setHint(opts.filterHint or "输入关键字筛选")
     root.addView(filterEt, LinearLayout.LayoutParams(-1, dp(42)))
 
+    -- ctx 提前定义，供 headerView 回调使用（如事件编辑输入框里点选后刷新/关闭）
+    local ctx = {}
+    local shown = {}
+    function ctx.query() return tostring(filterEt.getText()) end
+    function ctx.close() dlg.dismiss() end
+
+    -- 【r27.173】可选顶部自定义区（事件编辑用它放"当前值输入框"）。
+    -- headerView(ctx) 返回要插入的 View；不传则无改动。
+    if type(opts.headerView) == "function" then
+        local ok, hv = pcall(opts.headerView, ctx)
+        if ok and hv then root.addView(hv, LinearLayout.LayoutParams(-1, -2)) end
+    end
+
     local gv = GridView(activity)
     gv.setNumColumns(2)
     gv.setColumnWidth(dp(160))
@@ -4620,11 +5679,6 @@ function gridPickDialog(opts)
     emptyTv.setTextSize(12)
     emptyTv.setTextColor(0xFF8B949E)
     emptyTv.setVisibility(8)
-
-    local ctx = {}
-    local shown = {}
-    function ctx.query() return tostring(filterEt.getText()) end
-    function ctx.close() dlg.dismiss() end
 
     -- 筛选：与 preset_keys 原逻辑一致——按空白切多个词，全部命中（plain 字面匹配）
     local function showList(q)
@@ -4688,17 +5742,35 @@ function gridPickDialog(opts)
     return ctx
 end
 
--- 通用：从 preset_keys 预置事件里选一个，或手动输入事件串。
--- 两处 kind=="event"（categoryPanel / 通道面板）原本各写一遍，统一到这里。
--- 【选择 + 新增模式】复用 gridPickDialog：双列列出预置事件，点某项直接选中返回；
--- 底部「新增事件」弹输入框手填，与 preset_keys 的「修改模式」共用同一套弹窗骨架。
--- manualTitle 可指定"手动输入"对话框标题；不传则用字段名。
+-- 通用：编辑事件串——【顶部输入框可直接修改/新增】+【下方预置事件列表点选填入】。
+-- 两处 kind=="event"（categoryPanel / 通道面板）共用。
+-- 【r27.173】旧的"点预置即选中 / 底部新增事件弹输入框"改为顶部常驻输入框：
+--   · 输入框预填 cur，可直接改（无论修改已有还是新增）；
+--   · 点预置项只把键名填入输入框（不立即提交），可继续改；
+--   · 底部「确定」提交输入框当前值，「取消」关闭。
+-- manualTitle 保留参数兼容（未使用）。
 function eventChoiceDialog(name, cur, done, manualTitle)
+    local valueEt = nil
     gridPickDialog({
-        title = "选择 " .. tostring(name),
-        tip = "双列列出预置事件；点某一项即选中，底部「新增事件」可手动输入。",
+        title = "编辑 " .. tostring(name),
+        tip = "顶部输入框可直接修改或输入新事件；点下方预置项可填入。",
         filterHint = "输入关键字筛选预置事件",
-        heightDp = 320,
+        heightDp = 300,
+        headerView = function(ctx)
+            local box = LinearLayout(activity)
+            box.setOrientation(LinearLayout.VERTICAL)
+            local lab = TextView(activity)
+            lab.setTextSize(11); lab.setTextColor(0xFF8B949E)
+            lab.setText("当前事件串（可直接修改）：")
+            box.addView(lab, LinearLayout.LayoutParams(-1, -2))
+            valueEt = EditText(activity)
+            valueEt.setSingleLine(true)
+            valueEt.setTextSize(14)
+            valueEt.setHint("如 a / space / Return")
+            if cur then valueEt.setText(tostring(cur)) end
+            box.addView(valueEt, LinearLayout.LayoutParams(-1, dp(42)))
+            return box
+        end,
         items = function()
             local arr = {}
             local keyList = {}
@@ -4714,20 +5786,16 @@ function eventChoiceDialog(name, cur, done, manualTitle)
             return arr
         end,
         onPick = function(item, pos, ctx)
-            ctx.close()
-            done(item.key)
+            -- 点预置项：填入顶部输入框，不提交、不关闭，用户可继续改后点确定
+            if valueEt then valueEt.setText(tostring(item.key)) end
         end,
         buttons = {
-            { label = "新增事件", fn = function(ctx)
-                -- 不关本层：inputDialog 叠在事件选择窗之上。
-                -- 取消输入框 → 只关输入框，回到本窗；确定 → 提交并关闭本窗回父面板。
-                inputDialog(manualTitle or name, "如 a / space / Return", cur,
-                    function(s)
-                        done(s ~= "" and s or nil)
-                        ctx.close()
-                    end)
+            { label = "确定", fn = function(ctx)
+                local s = valueEt and tostring(valueEt.getText()) or ""
+                done(s ~= "" and s or nil)
+                ctx.close()
             end },
-            { label = "返回", fn = function(ctx) ctx.close() end },
+            { label = "取消", fn = function(ctx) ctx.close() end },
         },
     })
 end
@@ -4993,6 +6061,549 @@ function attachLuaHighlight(et, text)
     addTextWatcher(et, watcher)
 end
 
+-- 【r27.187】UTF-8 字节位置 → Java UTF-16 char 索引。Lua string.find 返回字节位置(1-based)，
+-- 而 EditText.setSelection 要的是 Java char 索引：中文 UTF-8 占 3 字节但 1 char，emoji 占 4 字节
+-- 但 2 char(surrogate pair)。不转换会导致查找/跳行定位错位。bytePos 需落在字符边界。
+function __utf8ToJavaCharIndex(s, bytePos)
+    if type(s) ~= "string" then return 0 end
+    local lim = (bytePos or 1) - 1
+    if lim <= 0 then return 0 end
+    local i, cnt, n = 1, 0, #s
+    if lim > n then lim = n end
+    while i <= lim do
+        local b = s:byte(i)
+        local step
+        if b >= 0xF0 then step = 4; cnt = cnt + 2
+        elseif b >= 0xE0 then step = 3; cnt = cnt + 1
+        elseif b >= 0xC0 then step = 2; cnt = cnt + 1
+        else step = 1; cnt = cnt + 1 end
+        i = i + step
+    end
+    return cnt
+end
+
+-- 【r27.187】转义为 Lua pattern 字面量（非正则查找/替换时用，避免 . ( ) 等被当模式）
+function __plainPattern(s)
+    return tostring(s or ""):gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+end
+
+-- 【r27.192】统一的代码定位：光标/选中 + 让承载编辑器的 ScrollView 滚到目标行。
+-- 根因：源码编辑器 et 被 attachCodeLineNumbers 套进外层 ScrollView（文本全展开，
+-- 真正滚动的是 sv），旧代码只调 et.setSelection —— 光标移到目标行但 sv 没滚过去，
+-- 视觉上"查找/跳转没效果"。这里额外把 sv 滚到目标行使之可见。
+-- byteEnd 非空时选中 [bytePos, byteEnd) 区间（查找命中高亮）；否则仅定位光标（跳行）。
+function __tsCodeLocate(et, s, bytePos, byteEnd)
+    if not et then return end
+    pcall(function()
+        et.requestFocus()
+        local cs = __utf8ToJavaCharIndex(s, bytePos or 1)
+        local ce = byteEnd and __utf8ToJavaCharIndex(s, byteEnd) or cs
+        if ce > cs then et.setSelection(cs, ce) else et.setSelection(cs) end
+    end)
+    -- 滚外层 ScrollView：按目标字节位置之前的换行数估算行号 × 行高
+    pcall(function()
+        local sv = __tsEditorScroll
+        if not sv then return end
+        local prefix = s:sub(1, (bytePos or 1) - 1)
+        local _, nl = prefix:gsub("\n", "")
+        local line = nl + 1
+        local lh = 0
+        pcall(function() lh = et.getLineHeight() end)
+        if not lh or lh <= 0 then
+            pcall(function() lh = et.getTextSize() * 1.35 end)
+        end
+        if not lh or lh <= 0 then lh = dp(20) end
+        local y = math.max(0, (line - 3) * lh)
+        sv.scrollTo(0, math.floor(y))
+    end)
+    -- 【r27.197】横向滚到目标列：等宽字体下按该行内字节偏移估算像素宽
+    pcall(function()
+        local hsv = __tsEditorHSv
+        if not hsv then return end
+        local prefix = s:sub(1, (bytePos or 1) - 1)
+        local lastNl = prefix:match(".*()\n") or 0
+        local colBytes = (bytePos or 1) - lastNl   -- 该行内字节偏移
+        local cw = 0
+        pcall(function() cw = et.getTextSize() * 0.62 end)
+        if not cw or cw <= 0 then cw = dp(9) end
+        local x = math.max(0, colBytes * cw - hsv.getWidth() * 0.6)
+        hsv.scrollTo(math.floor(x), 0)
+    end)
+end
+
+-- 【r27.191】源码编辑工具：查找替换 / 行号跳转就地作为"编辑框上方区域"切换显示，
+-- 不再弹独立对话框、也不弹 ⋮ 菜单。全部 pcall 兜底，任何一步失败只影响该工具本身。
+function __srcToolBtn(label, w, fn)
+    local b = Button(activity)
+    b.setAllCaps(false); b.setTextSize(11); b.setText(label)
+    -- 【r27.205】清掉 Button 默认 minWidth：真机 ROM 默认 minWidth≈64dp 会撑宽按钮，
+    -- 把同排按钮挤到文字显示不全（"下一个"曾被挤掉字）。让传入的固定宽度真正生效。
+    pcall(function() b.setMinWidth(0) end)
+    -- 【r27.192】把错误 toast 出来，便于定位且不中断工具。
+    b.onClick = function()
+        local ok, err = pcall(fn)
+        if not ok then pcall(toast, label .. "失败：" .. tostring(err)) end
+    end
+    return b, LinearLayout.LayoutParams(dp(w), -2)
+end
+
+function __srcToolEdit(hint)
+    local e = EditText(activity)
+    e.setSingleLine(true); e.setTextSize(12); e.setHint(hint)
+    return e, LinearLayout.LayoutParams(-1, dp(42))
+end
+
+function __srcToolRow(root)
+    local r = LinearLayout(activity)
+    r.setOrientation(LinearLayout.HORIZONTAL)
+    r.setGravity(Gravity.CENTER_VERTICAL)
+    root.addView(r, LinearLayout.LayoutParams(-1, dp(42)))
+    return r
+end
+
+-- 查找替换面板（控件加进 root）
+-- 【r27.205】两行布局：
+--   查找行 = 查找输入框 + 查找 + 上一个 + 下一个
+--   替换行 = 替换为输入框 + 替换 + 全部替换 + 正则:关
+-- 上/下查找紧挨查找框、全部替换/正则紧挨替换框，操作分区更直观；面板由 4 行压成 2 行。
+function __buildFindReplacePanel(et, root)
+    local regexOn = false
+    local curPos = 0   -- 最近一次命中起始字节；上/下查找以此为参考，0=尚未查找
+    local function text() return tostring(et.getText()) end
+
+    -- 【r27.207】正则默认"适配行"：逐行匹配（. 不跨行、^ $ 锚定每行）。
+    -- 仅当模式显式含换行符号类（字面换行 \n/\r 或 Lua 类 %c/%s）时才全文匹配、允许跨行。
+    local function hasNewlineClass(pat)
+        if pat:find("\n", 1, true) or pat:find("\r", 1, true) then return true end
+        local i = 1
+        while i <= #pat do
+            local ch = pat:sub(i, i)
+            if ch == "%" then
+                local nxt = pat:sub(i + 1, i + 1)
+                if nxt == "%" then
+                    i = i + 2            -- %% = 字面百分号，跳过（避免误判 %%c）
+                else
+                    if nxt == "c" or nxt == "s" then return true end
+                    i = i + 2
+                end
+            else
+                i = i + 1
+            end
+        end
+        return false
+    end
+    -- 逐行匹配：仅正则、且模式不含换行类
+    local function linewise(pat)
+        return regexOn and not hasNewlineClass(pat)
+    end
+
+    local function findPat(q) return q, not regexOn end
+    local function subPatAndRep(q, rep)
+        if regexOn then return q, rep end
+        return __plainPattern(q), rep:gsub("%%", "%%%%")
+    end
+    local function locate(bs, be)
+        __tsCodeLocate(et, text(), bs, be)
+    end
+
+    -- 收集全文所有命中 {{bs,be},...}，bs/be 为 1-based 字节、be 为命中结束（含）。
+    -- lw=true 时按行切分逐行 find，再把行内偏移换回全文偏移。
+    local function collectMatches(s, pat, plain, lw)
+        local res = {}
+        local function scan(str, base)
+            local from = 1
+            while true do
+                local a, b = str:find(pat, from, plain)
+                if not a then break end
+                res[#res + 1] = { bs = base + a - 1, be = base + b - 1 }
+                from = (b > a) and (b + 1) or (a + 1)
+            end
+        end
+        if not lw then
+            scan(s, 1)
+        else
+            local pos = 1
+            while true do
+                local nl = s:find("\n", pos, true)
+                local le = nl and (nl - 1) or #s
+                scan(s:sub(pos, le), pos)
+                if not nl then break end
+                pos = nl + 1
+                if pos > #s then break end
+            end
+        end
+        return res
+    end
+
+    -- 替换：maxN=1 单个、nil 全部；lw=true 时逐行 gsub 后拼回（保留换行）。
+    local function replaceText(s, pat, rep, plain, lw, maxN)
+        if not lw then
+            if maxN then return s:gsub(pat, rep, maxN) end
+            return s:gsub(pat, rep)
+        end
+        local out, total, pos = {}, 0, 1
+        while true do
+            local nl = s:find("\n", pos, true)
+            local le = nl and (nl - 1) or #s
+            local line = s:sub(pos, le)
+            local nline, k
+            if maxN then nline, k = line:gsub(pat, rep, maxN - total)
+            else nline, k = line:gsub(pat, rep) end
+            out[#out + 1] = nline
+            total = total + k
+            if maxN and total >= maxN then
+                if nl then out[#out + 1] = "\n"; out[#out + 1] = s:sub(nl + 1) end
+                break
+            end
+            if not nl then break end
+            out[#out + 1] = "\n"
+            pos = nl + 1
+            if pos > #s then break end
+        end
+        return table.concat(out), total
+    end
+
+    -- 行1：查找输入框（权重占满）+ 查找 + 上一个 + 下一个
+    local rFind = __srcToolRow(root)
+    local findEt = EditText(activity)
+    findEt.setSingleLine(true); findEt.setTextSize(12); findEt.setHint("查找…")
+    rFind.addView(findEt, LinearLayout.LayoutParams(0, dp(42), 1))
+    -- forward=true 找下一个，false 找上一个；到尾/到头自动回绕
+    local function doFind(forward)
+        local q = tostring(findEt.getText())
+        if q == "" then toast("请输入查找内容"); return end
+        local pat, plain = findPat(q)
+        local ms = collectMatches(text(), pat, plain, linewise(pat))
+        if #ms == 0 then toast("未找到：" .. q); return end
+        local hit
+        if forward then
+            for _, m in ipairs(ms) do
+                if m.bs > curPos then hit = m; break end
+            end
+            if not hit then hit = ms[1]; toast("已回到开头继续查找") end
+        else
+            for i = #ms, 1, -1 do
+                if ms[i].bs < curPos then hit = ms[i]; break end
+            end
+            if not hit then hit = ms[#ms]; toast("已回到末尾继续查找") end
+        end
+        curPos = hit.bs
+        locate(hit.bs, hit.be + 1)
+    end
+    local bF = __srcToolBtn("查找", 68, function() doFind(true) end)
+    rFind.addView(bF, LinearLayout.LayoutParams(dp(68), -2))
+    local bPrev = __srcToolBtn("上一个", 68, function() doFind(false) end)
+    rFind.addView(bPrev, LinearLayout.LayoutParams(dp(68), -2))
+    local bNext = __srcToolBtn("下一个", 68, function() doFind(true) end)
+    rFind.addView(bNext, LinearLayout.LayoutParams(dp(68), -2))
+    -- 行2：替换为输入框（权重占满）+ 替换 + 全部替换 + 正则:关
+    local rRep = __srcToolRow(root)
+    local repEt = EditText(activity)
+    repEt.setSingleLine(true); repEt.setTextSize(12); repEt.setHint("替换为…")
+    rRep.addView(repEt, LinearLayout.LayoutParams(0, dp(42), 1))
+    local bRep = __srcToolBtn("替换", 68, function()
+        local q = tostring(findEt.getText())
+        if q == "" then toast("请输入查找内容"); return end
+        local pat, rep = subPatAndRep(q, tostring(repEt.getText()))
+        local s = text()
+        local ns, n = replaceText(s, pat, rep, not regexOn, linewise(pat), 1)
+        if n == 0 then toast("未找到可替换内容"); return end
+        et.setText(ns); curPos = 0; toast("已替换 1 处")
+    end)
+    rRep.addView(bRep, LinearLayout.LayoutParams(dp(68), -2))
+    local bAll = __srcToolBtn("全部替换", 68, function()
+        local q = tostring(findEt.getText())
+        if q == "" then toast("请输入查找内容"); return end
+        local pat, rep = subPatAndRep(q, tostring(repEt.getText()))
+        local s = text()
+        local ns, n = replaceText(s, pat, rep, not regexOn, linewise(pat), nil)
+        if n == 0 then toast("未找到可替换内容"); return end
+        et.setText(ns); curPos = 0; toast("已替换 " .. n .. " 处")
+    end)
+    rRep.addView(bAll, LinearLayout.LayoutParams(dp(68), -2))
+    local bRx
+    bRx = __srcToolBtn("正则:关", 68, function()
+        regexOn = not regexOn; curPos = 0
+        bRx.setText(regexOn and "正则:开" or "正则:关")
+        toast(regexOn and "正则默认逐行匹配；含换行类(换行/%c/%s)时全文匹配" or "普通模式：按字面文本查找")
+    end)
+    rRep.addView(bRx, LinearLayout.LayoutParams(dp(68), -2))
+end
+
+-- 行号跳转控件加进指定 row（【r27.205】并入顶部 head 行、⋮ 左侧）
+function __buildGotoLineControls(et, row, gotoW)
+    local gotoEt = EditText(activity)
+    gotoEt.setSingleLine(true); gotoEt.setTextSize(12); gotoEt.setHint("行号…")
+    -- 【r27.206】gotoW 非空=固定窄宽（head 行用，约原来三分之一）；nil=权重占满（兼容单独成行）
+    local gotoLp = gotoW and LinearLayout.LayoutParams(dp(gotoW), dp(42))
+                          or LinearLayout.LayoutParams(0, dp(42), 1)
+    row.addView(gotoEt, gotoLp)
+    local bGo = __srcToolBtn("跳转", 56, function()
+        local ln = tonumber(tostring(gotoEt.getText()):match("%d+") or "")
+        if not ln or ln < 1 then toast("请输入有效行号"); return end
+        local s = tostring(et.getText())
+        local bytePos, cur = 1, 1
+        while cur < ln do
+            local nl = s:find("\n", bytePos, true)
+            if not nl then bytePos = #s + 1; break end
+            bytePos = nl + 1; cur = cur + 1
+        end
+        __tsCodeLocate(et, s, bytePos)
+        toast("已跳到第 " .. ln .. " 行")
+    end)
+    row.addView(bGo, LinearLayout.LayoutParams(dp(56), -2))
+end
+
+-- 兼容旧调用：若他处仍调用 __buildGotoLinePanel，则单独成一行
+function __buildGotoLinePanel(et, root)
+    __buildGotoLineControls(et, __srcToolRow(root))
+end
+
+-- 构建工具视图（顶部自带 ⋮ 按钮），返回 (view, ⋮按钮)，供 codeEditDialog 就地切换
+-- 构建工具视图（顶部自带 ⋮ 按钮），返回 (view, ⋮按钮)，供 codeEditDialog 就地切换
+-- 【r27.209】head 行常驻，行号框左侧两个图标：↶撤销 / ↷重做（双栈）。⋮ 只切换查找替换面板。
+-- 构建工具栏：(常驻 head 行, ⋮按钮, 可切换的查找替换面板)
+-- 【r27.209】head 行(⋮及其左边的撤销/重做/行号/跳转)常驻；⋮ 只切换查找替换面板。
+-- 撤销/重做用相对弧形箭头 ↶/↷，双栈实现，新编辑清空重做栈。
+function attachEditorToolbars(et, opts, ctx)
+    -- 撤销/重做双栈：undoStack[#] 为当前文本；redoStack 存被撤销的快照。
+    -- 跨 et.setText 有效（高亮只改 span、文本不变，不会污染栈）。
+    local undoStack, redoStack = {}, {}
+    local applyingHistory = false
+    local MAX_HISTORY = 80
+    local function curTxt() return tostring(et.getText()) end
+    undoStack[1] = curTxt()
+    addTextWatcher(et, {
+        beforeTextChanged = function() end,
+        onTextChanged = function() end,
+        afterTextChanged = function()
+            if applyingHistory then return end
+            local s = curTxt()
+            if undoStack[#undoStack] ~= s then
+                undoStack[#undoStack + 1] = s
+                if #undoStack > MAX_HISTORY then table.remove(undoStack, 1) end
+                redoStack = {}   -- 产生新编辑后，之前的重做分支作废
+            end
+        end,
+    })
+    local function resetHistory()
+        applyingHistory = true
+        undoStack = { curTxt() }
+        redoStack = {}
+        applyingHistory = false
+    end
+    if ctx then ctx.clearHistory = resetHistory end  -- 供换文件/重载后清栈
+    local function applyText(s)
+        applyingHistory = true
+        pcall(function() et.setText(s) end)
+        applyingHistory = false
+    end
+    local function doUndo()
+        if #undoStack <= 1 then toast("没有可撤销的编辑"); return end
+        local cur = table.remove(undoStack)       -- 当前快照弹出
+        redoStack[#redoStack + 1] = cur           -- 压入重做栈
+        applyText(undoStack[#undoStack])
+        toast("已撤销")
+    end
+    local function doRedo()
+        if #redoStack == 0 then toast("没有可重做的编辑"); return end
+        local nxt = table.remove(redoStack)       -- 重做栈顶弹出
+        undoStack[#undoStack + 1] = nxt           -- 压回撤销栈
+        applyText(nxt)
+        toast("已重做")
+    end
+
+    -- 【r27.210】标题行(常驻)：标题(权重) + ↶撤销 + ↷重做 + 行号框 + 跳转 + ⋮ 全部同一行
+    local head = LinearLayout(activity)
+    head.setOrientation(LinearLayout.HORIZONTAL)
+    head.setGravity(Gravity.CENTER_VERTICAL)
+    head.setPadding(dp(18), dp(10), dp(6), dp(6))
+    local titleTv = TextView(activity)
+    titleTv.setTextSize(18); titleTv.setTextColor(0xFFE6EDF3)
+    titleTv.setText(opts.title or "编辑")
+    head.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1))
+    -- 【r27.211】撤销/重做按钮宽度由 32dp 增加三分之一到 43dp
+    local bUndo, bRedo = __srcToolBtn("↶", 43, doUndo), __srcToolBtn("↷", 43, doRedo)
+    bUndo.setTextSize(18); bRedo.setTextSize(18)
+    head.addView(bUndo, LinearLayout.LayoutParams(dp(43), -2))
+    head.addView(bRedo, LinearLayout.LayoutParams(dp(43), -2))
+    __buildGotoLineControls(et, head, 60)
+    local more = Button(activity)
+    more.setAllCaps(false); more.setTextSize(20); more.setText("⋮")
+    pcall(function() more.setMinWidth(0) end)
+    head.addView(more, LinearLayout.LayoutParams(dp(40), -2))
+
+    -- 查找替换面板（可切换：⋮ 控制显示/隐藏）
+    local findPanel = LinearLayout(activity)
+    findPanel.setOrientation(LinearLayout.VERTICAL)
+    findPanel.setPadding(dp(12), dp(4), dp(12), dp(4))
+    __buildFindReplacePanel(et, findPanel)
+
+    return head, more, findPanel, titleTv
+end
+
+-- 【r27.186】源码编辑框行号栏：行号 TextView 与 EditText 并排放入横向 LinearLayout，
+-- 外层再套一个 ScrollView 让两者一起滚动（避免单独监听 EditText 滚动同步的机型兼容问题）。
+-- 成功把带行号的编辑器加入 lay 并返回 true；任何一步失败则不 addView、返回 false，
+-- 由调用方回退成原来的纯 EditText（行号是增强，绝不能让编辑器打不开）。
+function attachCodeLineNumbers(et, lay, opts)
+    local built = false
+    local ok = pcall(function()
+        local tsize = opts.textSize or 14
+        local pt = dp(4)
+
+        -- 代码框：字体/行距/padding/gravity 统一设置（行距归零，行高完全交给真实 Layout）
+        et.setGravity(Gravity.TOP)
+        et.setPadding(pt, pt, pt, pt)
+        pcall(function()
+            local TF = luajava.bindClass("android.graphics.Typeface")
+            et.setTypeface(TF.MONOSPACE)
+        end)
+        pcall(function()
+            et.setIncludeFontPadding(true)
+            et.setLineSpacing(0, 1.0)
+        end)
+
+        -- 【r27.202】根治"随行数增加 gradual 错位"：
+        -- 旧版用一整块 EditText + 统一 lineSpacing 校准，无法匹配代码框中含中文行
+        -- 因字体 fallback 变高、纯英文行较矮的逐行差异 —— 误差逐行累加，越往下越偏。
+        -- 新版行号栏 = 垂直 LinearLayout，逐行一个 TextView，其高度 = 代码框对应行的
+        -- 真实行高（et.getLayout().getLineTop(i+1)-getLineTop(i)），逐行严格对齐、零累积。
+        local gutter = LinearLayout(activity)
+        gutter.setOrientation(LinearLayout.VERTICAL)
+        gutter.setPadding(0, pt, dp(8), pt)  -- 顶部 padding 与代码框一致，首行对齐
+        pcall(function()
+            gutter.setFocusable(false)
+            gutter.setFocusableInTouchMode(false)
+            gutter.setClickable(false)
+        end)
+
+        local lastSig = ""
+        local retry = 0
+        local function rebuild()
+            local s = tostring(et.getText())
+            if #s > 40000 then return end
+            local layout = nil
+            pcall(function() layout = et.getLayout() end)
+            if not layout then
+                -- view 还未完成 measure/layout：延迟重试，拿到真实 Layout 再建
+                retry = retry + 1
+                if retry < 8 then nextTick(function() pcall(rebuild) end) end
+                return
+            end
+            local n = 0
+            pcall(function() n = layout.getLineCount() end)
+            if not n or n <= 0 then return end
+            local totalH = 0
+            pcall(function() totalH = layout.getLineTop(n) end)
+            -- 签名：行数 + 总高度。两者都不变时行高分布也未变，跳过重建（避免每次输入重建几十个 View）
+            local sig = tostring(n) .. ":" .. tostring(math.floor(totalH))
+            if sig == lastSig then return end
+            lastSig = sig
+
+            gutter.removeAllViews()
+            local eh = 0
+            pcall(function() eh = et.getLineHeight() end)
+            for i = 0, n - 1 do
+                local top, bot = 0, 0
+                pcall(function()
+                    top = layout.getLineTop(i)
+                    bot = layout.getLineTop(i + 1)
+                end)
+                local h = bot - top
+                if h <= 0 then h = eh > 0 and eh or math.ceil(tsize * 1.5) end
+                local tv = TextView(activity)
+                tv.setTextSize(tsize)
+                tv.setTextColor(0xFF6E7681)
+                tv.setGravity(Gravity.TOP + Gravity.RIGHT)
+                tv.setPadding(0, 0, 0, 0)
+                pcall(function()
+                    tv.setTypeface(et.getTypeface())
+                    tv.setIncludeFontPadding(true)
+                    tv.setLineSpacing(0, 1.0)
+                    tv.setFocusable(false)
+                    tv.setClickable(false)
+                end)
+                tv.setText(tostring(i + 1))
+                local tvlp = LinearLayout.LayoutParams(-1, math.floor(h))
+                pcall(function() tvlp.gravity = Gravity.TOP end)
+                gutter.addView(tv, tvlp)
+            end
+            local d = #tostring(n)
+            local gw = d <= 2 and dp(34) or (d == 3 and dp(46) or dp(58))
+            local glp = LinearLayout.LayoutParams(gw, -2)
+            pcall(function() glp.gravity = Gravity.TOP end)
+            gutter.setLayoutParams(glp)
+
+            -- 一次性诊断：记录真机逐行行高样本，便于确认"逐行定位"生效
+            pcall(function()
+                local mark = "/sdcard/Download/.ts_lh_r27_202"
+                local f0 = io.open(mark, "r")
+                if not f0 then
+                    local f = io.open("/sdcard/Download/主题工作室_行高诊断.txt", "a")
+                    if f then
+                        local t1, t2, t3 = 0, 0, 0
+                        pcall(function()
+                            t1 = layout.getLineTop(1) - layout.getLineTop(0)
+                            if n > 1 then t2 = layout.getLineTop(2) - layout.getLineTop(1) end
+                            if n > 2 then t3 = layout.getLineTop(3) - layout.getLineTop(2) end
+                        end)
+                        f:write(os.date("%m-%d %H:%M:%S")
+                            .. " 逐行定位 lines=" .. tostring(n)
+                            .. " h1=" .. tostring(math.floor(t1 + 0.5))
+                            .. " h2=" .. tostring(math.floor(t2 + 0.5))
+                            .. " h3=" .. tostring(math.floor(t3 + 0.5))
+                            .. " total=" .. tostring(math.floor(totalH)) .. "\n")
+                        f:close()
+                        local m = io.open(mark, "w"); if m then m:write("1"); m:close() end
+                    end
+                end
+            end)
+        end
+
+        addTextWatcher(et, {
+            afterTextChanged = function()
+                nextTick(function() pcall(rebuild) end)
+            end,
+            beforeTextChanged = function() end,
+            onTextChanged = function() end,
+        })
+
+        -- 代码框固定足够大的宽度，横向滚动交给外层 HorizontalScrollView
+        local codeW = dp(3000)
+        local hsv = HorizontalScrollView(activity)
+        hsv.addView(et, LinearLayout.LayoutParams(codeW, -2))
+
+        -- 结构：sv(纵向滚) > row(横向) > [gutter 固定宽(逐行行号), hsv(占满剩余) > et 固定大宽]
+        local row = LinearLayout(activity)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        pcall(function() row.setBaselineAligned(false) end)
+        local glp0 = LinearLayout.LayoutParams(dp(44), -2)
+        pcall(function() glp0.gravity = Gravity.TOP end)
+        row.addView(gutter, glp0)
+        local hlp0 = LinearLayout.LayoutParams(0, -2, 1)  -- hsv 权重占满剩余宽
+        pcall(function() hlp0.gravity = Gravity.TOP end)
+        row.addView(hsv, hlp0)
+        local sv = ScrollView(activity)
+        sv.addView(row)
+        -- 初次构建：延迟到 view 完成 measure/layout、能拿到真实 Layout 后
+        nextTick(function() pcall(rebuild) end)
+
+        -- 【r27.192】纵向滚动容器，供查找/跳转定位
+        __tsEditorScroll = sv
+        -- 【r27.197】横向滚动容器，供查找/跳转定位到目标列
+        __tsEditorHSv = hsv
+        if opts.fullScreen then
+            lay.addView(sv, LinearLayout.LayoutParams(-1, 0, 1))
+        else
+            lay.addView(sv, LinearLayout.LayoutParams(-1, dp(opts.heightDp or 300)))
+        end
+        built = true
+    end)
+    if not ok then return false end
+    return built
+end
+
 -- 通用：多行 Lua 代码编辑弹窗骨架（tip + 高亮编辑框 + 三个按钮）。
 -- opts: title, tipText, text, minLines, buttons={{label=..., fn=function(txt)...end}, ...}
 -- 每个按钮的 fn 在点击时被调用，参数是【当前编辑框文本内容字符串】（不是 getText 函数本身！）；
@@ -5000,9 +6611,13 @@ end
 -- 只负责 UI 与高亮，具体校验/写回逻辑由调用方的 fn 决定，保持"永不执行 Lua"。
 function codeEditDialog(opts)
     opts = opts or {}
+    -- 【r27.182】dlg/et 提前声明，供 topView 按钮闭包在点击时引用（那时已创建）
+    -- 【r27.198】popup/dismiss：全屏源码编辑页用 PopupWindow，统一关闭入口
+    local dlg, et, popup, dismiss
     local lay = LinearLayout(activity)
     lay.setOrientation(LinearLayout.VERTICAL)
-    lay.setPadding(dp(12), dp(8), dp(12), dp(4))
+    -- 【r27.196】全屏页内容区不留左右内边距，真正铺满屏宽
+    if opts.fullScreen then lay.setPadding(0, dp(8), 0, dp(4)) else lay.setPadding(dp(12), dp(8), dp(12), dp(4)) end
     if opts.tipText then
         local tip = TextView(activity)
         tip.setTextSize(11)
@@ -5010,55 +6625,172 @@ function codeEditDialog(opts)
         tip.setText(opts.tipText)
         lay.addView(tip, LinearLayout.LayoutParams(-1, -2))
     end
-    local et = EditText(activity)
+    -- 【r27.209】源码编辑页：head 行(撤销/重做/行号/⋮)常驻；⋮ 只切换查找替换面板显隐。
+    local normalView, findPanel, moreTool, titleTv
+    local ctx = {
+        getText = function() return et and tostring(et.getText()) or "" end,
+        close = function() if dismiss then pcall(dismiss) end end,
+        -- 【r27.203】就地换文件：只替换编辑框文本，不关闭/重建弹窗。
+        -- 高亮 watcher(attachLuaHighlight) 与行号 watcher(attachCodeLineNumbers) 都已绑定在 et 上，
+        -- 直接 setText 会自动触发两者重染/重算，无需重新 attach（那会重复叠加 watcher）。
+        setText = function(s)
+            if et then pcall(function() et.setText(tostring(s or "")) end) end
+            -- 【r27.208】切文件/重载后清空撤回快照栈，避免撤回到上一个文件的内容
+            if ctx.clearHistory then pcall(ctx.clearHistory) end
+        end,
+        -- 【r27.203】就地更新标题文字（切到 require 文件/切回键盘时）
+        setTitle = function(s) if titleTv then pcall(function() titleTv.setText(tostring(s or "")) end) end end,
+    }
+    -- 【r27.210】normalView 先建空壳；标题行(head，含工具按钮)在 et 就绪后构建并置顶。
+    if opts.tools then
+        normalView = LinearLayout(activity)
+        normalView.setOrientation(LinearLayout.VERTICAL)
+    elseif opts.topView then
+        pcall(function() opts.topView(lay, ctx) end)
+    end
+    et = EditText(activity)
     et.setGravity(Gravity.TOP)
     et.setTextSize(opts.textSize or 14)
     et.setMinLines(opts.minLines or 10)
     attachLuaHighlight(et, opts.text or "")
-    et.setLayoutParams(LinearLayout.LayoutParams(-1, dp(opts.heightDp or 300)))
-    lay.addView(et)
-
-    local dlg = LuaDialog(activity)
-    dlg.setTitle(opts.title or "编辑")
-    dlg.setView(lay)
-    local function getText() return tostring(et.getText()) end
-    local function setBtn(label, fn) dlg.setButton(label, fn) end
-    local function setBtn2(label, fn) dlg.setButton2(label, fn) end
-    local function setBtn3(label, fn) dlg.setButton3(label, fn) end
-    local setters = { setBtn, setBtn2, setBtn3 }
-    for i, btn in ipairs(opts.buttons or {}) do
-        local setter = setters[i]
-        if setter then
-            setter(btn.label, function()
-                -- 传【文本内容字符串】给按钮回调；切勿传 getText 函数本身，
-                -- 否则 fn(raw) 里 raw:match(...) 会报 "attempt to index a function value"。
-                -- 【r27.57】按钮回调整体 pcall：真机 AndroLua 里未捕获的 Lua 异常会
-                -- 直接结束 Activity（表现为"工具自己退出"）。这里兜住异常、把具体
-                -- 错误 toast 出来、并保持弹窗不关，便于定位且不丢用户正在编辑的内容。
-                local ok, keep = pcall(function()
-                    return btn.fn and btn.fn(getText())
-                end)
-                if not ok then
-                    logErr("按钮:" .. tostring(btn.label), keep)
-                    -- 落盘取证：工具不退出，但把 Lua 堆栈写进文件，便于事后定位
-                    pcall(function()
-                        local f = io.open("/sdcard/Download/主题工作室_按钮错误.txt", "a")
-                        if f then
-                            f:write("\n===== " .. os.date("%m-%d %H:%M:%S")
-                                .. " 按钮[" .. tostring(btn.label) .. "] =====\n"
-                                .. tostring(keep) .. "\n")
-                            f:close()
-                        end
-                    end)
-                    pcall(toast, btn.label .. "失败：" .. tostring(keep))
-                    return   -- 出错时保持弹窗打开，不清空、不退出
+    -- 【r27.210】标题+工具行置顶常驻；require 行紧随其后；查找替换面板默认收起、⋮ 切换。
+    if opts.tools then
+        local ok = pcall(function()
+            local head
+            head, moreTool, findPanel, titleTv = attachEditorToolbars(et, opts, ctx)
+            normalView.addView(head, LinearLayout.LayoutParams(-1, -2))     -- 标题+撤销/重做/行号/⋮，置顶
+            if opts.topView then pcall(function() opts.topView(normalView, ctx) end) end  -- require 按钮行
+            lay.addView(normalView, LinearLayout.LayoutParams(-1, -2))
+            lay.addView(findPanel, LinearLayout.LayoutParams(-1, -2))
+            findPanel.setVisibility(8)  -- GONE
+        end)
+        if not ok then
+            -- 兜底：工具构建失败也要显示标题与 require 行，绝不让编辑器打不开
+            pcall(function()
+                if not titleTv then
+                    titleTv = TextView(activity)
+                    titleTv.setTextSize(18); titleTv.setTextColor(0xFFE6EDF3)
+                    titleTv.setText(opts.title or "编辑")
                 end
-                if keep ~= false and btn.close ~= false then dlg.dismiss() end
+                normalView.addView(titleTv, LinearLayout.LayoutParams(-1, -2))
+                if opts.topView then pcall(function() opts.topView(normalView, ctx) end) end
+                lay.addView(normalView, LinearLayout.LayoutParams(-1, -2))
             end)
         end
     end
-    dlg.show()
-    return dlg
+    -- 【r27.186】源码编辑页可开行号栏；失败自动回退为原来的纯 EditText
+    -- 【r27.187】源码编辑页在 et 上绑定工具条回调（此时 et 已就绪）
+    local withLines = false
+    if opts.lineNumbers then withLines = attachCodeLineNumbers(et, lay, opts) end
+    if not withLines then
+        et.setLayoutParams(LinearLayout.LayoutParams(-1, 0, 1))  -- 权重填充剩余高度
+        lay.addView(et)
+    end
+
+    -- 【r27.198】全屏源码编辑页改用 PopupWindow：
+    -- LuaDialog 继承 AlertDialog，其 contentPanel 宽度受 ROM 主题强制（最小宽度/百分比/
+    -- 内边距），清 padding 治标不治本——这正是"始终铺不满屏幕"的根因。
+    -- PopupWindow 的 contentView 就是 lay 本身，宽高设 MATCH_PARENT 即真正铺满，无 contentPanel。
+    local isFull = opts.fullScreen and true or false
+    -- 【r27.209】⋮ 只切换查找替换面板显隐；normalView(标题+require行)与 head 行均常驻。
+    -- 用 Lua 侧状态标志，不依赖真机 getVisibility() 的返回值比较。
+    local findShown = false
+    local function toggle()
+        if not findPanel then return end
+        findShown = not findShown
+        pcall(function() findPanel.setVisibility(findShown and 0 or 8) end)  -- 0=VISIBLE, 8=GONE
+    end
+    if moreTool then moreTool.onClick = function() pcall(toggle) end end
+    -- 按钮回调公共体：全屏(自绘按钮)与普通(原生按钮)共用
+    local function runBtn(btn)
+        -- 传【文本内容字符串】给按钮回调；切勿传 getText 函数本身，
+        -- 否则 fn(raw) 里 raw:match(...) 会报 "attempt to index a function value"。
+        -- 【r27.57】按钮回调整体 pcall：真机 AndroLua 里未捕获的 Lua 异常会
+        -- 直接结束 Activity（表现为"工具自己退出"）。这里兜住异常、把具体
+        -- 错误 toast 出来、并保持弹窗不关，便于定位且不丢用户正在编辑的内容。
+        local ok, keep = pcall(function()
+            -- 【r27.200】r27.198 整段替换时丢了局部 getText 定义，改用 ctx.getText（一直存在）
+            return btn.fn and btn.fn(ctx.getText())
+        end)
+        if not ok then
+            logErr("按钮:" .. tostring(btn.label), keep)
+            -- 落盘取证：工具不退出，但把 Lua 堆栈写进文件，便于事后定位
+            pcall(function()
+                local f = io.open("/sdcard/Download/主题工作室_按钮错误.txt", "a")
+                if f then
+                    f:write("\n===== " .. os.date("%m-%d %H:%M:%S")
+                        .. " 按钮[" .. tostring(btn.label) .. "] =====\n"
+                        .. tostring(keep) .. "\n")
+                    f:close()
+                end
+            end)
+            pcall(toast, btn.label .. "失败：" .. tostring(keep))
+            return   -- 出错时保持弹窗打开，不清空、不退出
+        end
+        if keep ~= false and btn.close ~= false then pcall(dismiss) end
+    end
+
+    if isFull then
+        -- 底部按钮行（PopupWindow 没有 setButton，自绘；等宽平分）
+        local btnRow = LinearLayout(activity)
+        btnRow.setOrientation(LinearLayout.HORIZONTAL)
+        btnRow.setGravity(Gravity.CENTER_VERTICAL)
+        btnRow.setPadding(dp(6), dp(4), dp(6), dp(8))
+        for _, btn in ipairs(opts.buttons or {}) do
+            local b = Button(activity)
+            b.setAllCaps(false); b.setTextSize(12); b.setText(btn.label)
+            b.onClick = function() runBtn(btn) end
+            btnRow.addView(b, LinearLayout.LayoutParams(0, dp(46), 1))
+        end
+        lay.addView(btnRow, LinearLayout.LayoutParams(-1, -2))
+        lay.setBackgroundColor(0xFF161B22)
+        -- PopupWindow：contentView=lay，宽高 MATCH_PARENT 真正铺满屏幕
+        pcall(function()
+            popup = PopupWindow(lay, -1, -1, true)
+            popup.setOutsideTouchable(false)
+            popup.setFocusable(true)
+            pcall(function()
+                local WM = luajava.bindClass("android.view.WindowManager")
+                popup.setSoftInputMode(WM.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            end)
+        end)
+        dismiss = function() if popup then pcall(function() popup.dismiss() end) end end
+    else
+        dlg = LuaDialog(activity)
+        -- 【r27.191】tools 页用自绘标题行（纳入视图切换），不再用原生标题栏 / setCustomTitle
+        if not opts.tools then dlg.setTitle(opts.title or "编辑") end
+        dlg.setView(lay)
+        local setters = {
+            function(label, fn) dlg.setButton(label, fn) end,
+            function(label, fn) dlg.setButton2(label, fn) end,
+            function(label, fn) dlg.setButton3(label, fn) end,
+        }
+        for i, btn in ipairs(opts.buttons or {}) do
+            local setter = setters[i]
+            if setter then setter(btn.label, function() runBtn(btn) end) end
+        end
+        dismiss = function() if dlg then pcall(function() dlg.dismiss() end) end end
+    end
+
+    -- 显示：全屏 PopupWindow 锚定整个 DecorView、居中、MATCH_PARENT；
+    -- 若 PopupWindow 创建失败则回退AlertDialog，保证功能不丢。
+    if isFull and popup then
+        local shown = pcall(function()
+            popup.showAtLocation(activity.getWindow().getDecorView(), Gravity.CENTER, 0, 0)
+        end)
+        if not shown then
+            isFull = false; popup = nil
+        end
+    end
+    if not isFull then
+        if not dlg then
+            dlg = LuaDialog(activity)
+            dlg.setView(lay)
+        end
+        if not opts.tools then pcall(function() dlg.setTitle(opts.title or "编辑") end) end
+        dlg.show()
+    end
+    return isFull and popup or dlg
 end
 
 function mainDataFieldDialog(f)
@@ -6299,13 +8031,23 @@ end
 -- 事件串(ev) 用 resolveEventLabelFull 推导（preset / 去{} / table 的 label·send·text）。
 -- 面板回显不能"没写 label 就是未设置"——那会漏掉真机实际从事件推导出来的显示文字。
 function resolveDisplayText(r, k, ch)
-    local base = "rows." .. r .. ".keys." .. k
+    local base = __kbdBase(r, k)
     local textField = ch.label or ch.hint
     local explicit = textField and getKbdValue(base .. "." .. textField) or nil
     if type(explicit) == "string" and explicit ~= "" then return explicit end
     if type(explicit) == "number" then return tostring(explicit) end
+    -- 【r27.170】flex 模式显式字段为空：回退真机反射显示文字（getLabel/getHint），
+    --   与 rows 键盘"显式字段不足时展示真机实际显示"的逻辑一致；不在这里从事件串猜，
+    --   因为 flex 键脚本多无 label 字段，事件串推导出的文字可能与真机 getLabel 不同。
+    if __flexCtx.active then
+        local rt = __flexCtx.reflText
+        local rv = rt and rt[ch.id]
+        if type(rv) == "string" and rv ~= "" then return rv end
+    end
     -- 显式字段为空：按源码从本状态事件串推导（string/number/table 都覆盖）
     local ev = getKbdValue(base .. "." .. ch.ev)
+    -- 【r27.170】flex 模式事件串读不到时用反射事件原文，与弹窗事件串回显同源
+    if __flexCtx.active and (ev == nil or ev == "") then ev = __flexEvFallback(ch.ev) end
     if ev ~= nil then
         local full = resolveEventLabelFull(ev)
         if type(full) == "string" and full ~= "" then return full end
@@ -6315,12 +8057,26 @@ end
 
 channelEditDialog = function(r, k, chId)
     local ch = channelById(chId) or CHANNELS[1]
-    local base = "rows." .. r .. ".keys." .. k
-    local kdef = kbdEnv and kbdEnv.rows and kbdEnv.rows[r] and kbdEnv.rows[r].keys[k]
+    local base = __kbdBase(r, k)
+    local flexMode = __flexCtx.active and __flexCtx.path and true or false
+    local kdef
+    if flexMode then
+        kdef = __flexCtx.kdef or {}
+    else
+        kdef = kbdEnv and kbdEnv.rows and kbdEnv.rows[r] and kbdEnv.rows[r].keys[k]
+    end
     if type(kdef) ~= "table" then return end
 
-    local own = ownStyleName(r, k)
-    local stNameNow = keyEffectiveStyleName(r, k)
+    -- flex 模式：样式直接写 stName.*（不建专属表）；标题显示键名而非行号
+    local own
+    local stNameNow
+    if flexMode then
+        own = __flexCtx.stName or "key"
+        stNameNow = own
+    else
+        own = ownStyleName(r, k)
+        stNameNow = keyEffectiveStyleName(r, k)
+    end
     local dlg = LuaDialog(activity)
 
     local lay = LinearLayout(activity)
@@ -6346,7 +8102,10 @@ channelEditDialog = function(r, k, chId)
     local title = TextView(activity)
     title.setTextSize(12); title.setTextColor(ch.color)
     local curEv0 = getKbdValue(base .. "." .. ch.ev)
-    title.setText("第" .. r .. "行第" .. k .. "键 · " .. ch.name .. "　当前事件：" ..
+    -- 【r27.169】flex 模式读不到时回退 mKey 反射事件原文（解决"事件都没有"）
+    if flexMode and (not curEv0 or curEv0 == "") then curEv0 = __flexEvFallback(ch.ev) end
+    local keyLabel = flexMode and tostring(__flexCtx.stName or "key") or ("第" .. r .. "行第" .. k .. "键")
+    title.setText(keyLabel .. " · " .. ch.name .. "　当前事件：" ..
         (type(curEv0) == "string" and curEv0 ~= "" and curEv0 or "（未设置）"))
     lay.addView(title)
 
@@ -6369,6 +8128,11 @@ channelEditDialog = function(r, k, chId)
         return it
     end
     local function valText(v, kind)
+        -- 【r27.174】三态显示开关：nil=继承(真机默认显示) / true=强制显示 / false=隐藏
+        if kind == "showtri" then
+            if v == nil then return "默认(显示)" end
+            return v and "显示" or "隐藏"
+        end
         if v == nil then return "（未设置）" end
         if kind == "bool" then return v and "开" or "关" end
         if kind == "color" and type(v) == "number" then return string.format("#%06X", v % 0x1000000) end
@@ -6378,17 +8142,43 @@ channelEditDialog = function(r, k, chId)
     -- 事件串
     local gEvent = newGroup("事件")
     local curEv = getKbdValue(base .. "." .. ch.ev)
+    -- 【r27.169】flex 模式回退反射事件原文
+    if flexMode and (not curEv or curEv == "") then curEv = __flexEvFallback(ch.ev) end
     addItem(gEvent, "事件字符串", "event",
         (type(curEv) == "string" and curEv ~= "" and curEv) or nil,
         function(v)
             local path = base .. "." .. ch.ev
             if v == nil or v == "" then
-                if getKbdValue(path) ~= nil then unsetKbdValue(r, k, ch.ev) end
+                if getKbdValue(path) ~= nil then __flexUnset(base, r, k, ch.ev) end
             else
                 setKbdValue(path, tostring(v))
             end
             disableLiveTextOfKey(r, k)
         end, false)
+
+    -- 【r27.180】click 的状态替代事件：真机 Key.getEvent() 在
+    -- 正在输入(composing)/有候选(has_menu)/翻页(paging) 时用对应键级字段替换 click。
+    -- 三者与 click 同级，只在点击通道暴露编辑入口。
+    if ch.id == "click" then
+        for _, fd in ipairs({
+            { "composing", "正在输入时事件(composing)" },
+            { "has_menu", "有候选菜单时事件(has_menu)" },
+            { "paging", "翻页时事件(paging)" },
+        }) do
+            local field, name = fd[1], fd[2]
+            local path = base .. "." .. field
+            local cur = getKbdValue(path)
+            addItem(gEvent, name, "event",
+                (type(cur) == "string" and cur ~= "" and cur) or nil,
+                function(v)
+                    if v == nil or v == "" then
+                        if getKbdValue(path) ~= nil then __flexUnset(base, r, k, field) end
+                    else
+                        setKbdValue(path, tostring(v))
+                    end
+                end, false)
+        end
+    end
 
     -- ② 显示文字：就是这个状态 view 上当前显示的文字，和"事件"是两个不同字段。
     --    click 通道 → label 字段（键面文字）；长按/各方向 → 各自的角标文字字段(ch.hint)。
@@ -6403,12 +8193,29 @@ channelEditDialog = function(r, k, chId)
             function(v)
                 local path = base .. "." .. textField
                 if v == nil or v == "" then
-                    if getKbdValue(path) ~= nil then unsetKbdValue(r, k, textField) end
+                    if getKbdValue(path) ~= nil then __flexUnset(base, r, k, textField) end
                 else
                     setKbdValue(path, tostring(v))
                 end
                 disableLiveTextOfKey(r, k)
             end, false)
+        -- 【r27.174】标签是否显示（仅角标通道：长按/四向滑动）：
+        --   真机 KeyView 的 addHint/setLongClickText 先过 isShow()（KeyStyle.java 293），
+        --   show=false 则角标 View 根本不创建；而 Key.getHint(swipe) 在 hint_<dir> 为空时
+        --   回退到事件 label（Key.java 749-756）——所以"只改 click/swipe 事件就让角标冒出"
+        --   是真机固有行为，用本开关显式 show=false 即可压制。三态：默认(继承)/隐藏/显示。
+        --   click 主标签无独立 isShow（隐藏会连带整键），故不在此加。
+        if ch.id ~= "click" then
+            local showRel = ch.stPath   -- long_click / hint.up / hint.down / hint.left / hint.right
+            local showPath = own .. "." .. showRel .. ".show"
+            local curShow = channelField(stNameNow, showRel, "show")
+            addItem(gText, "标签是否显示", "showtri",
+                (type(curShow) == "boolean" and curShow) or nil,
+                function(v)
+                    if v == nil then unsetStyleValue(showPath)
+                    else setValue(showPath, v and true or false) end
+                end, true)
+        end
     end
 
     -- 下标提示（仅 click 通道，单独一组）：真机 mHints[0]——独立 hint。
@@ -6423,7 +8230,7 @@ channelEditDialog = function(r, k, chId)
             function(v)
                 local path = base .. "." .. ch.hint
                 if v == nil or v == "" then
-                    if getKbdValue(path) ~= nil then unsetKbdValue(r, k, ch.hint) end
+                    if getKbdValue(path) ~= nil then __flexUnset(base, r, k, ch.hint) end
                 else
                     setKbdValue(path, tostring(v))
                 end
@@ -6487,23 +8294,42 @@ channelEditDialog = function(r, k, chId)
 
     -- 整键通用属性（label 已归入 click 通道的"显示文字"，此处不再重复）
     local gCommon = newGroup("整键属性")
-    for _, fd in ipairs({ { "width", "键宽(%)" }, { "ascii", "ASCII覆盖" } }) do
-        local field, name = fd[1], fd[2]
+    -- 【r27.179】补齐真机 Key.java / Abs-RowKeyboardView 读取的键级标量字段。
+    -- 原只有 width/ascii；height 控制单键行高百分比，x/y 是 abs 键盘绝对定位坐标，
+    -- description 键描述，swipe_repeatable 滑动连发（真机 mk.get("swipe_repeatable").toboolean）。
+    for _, fd in ipairs({
+        { "width", "键宽(%)", "text" },
+        { "height", "键高(%)", "text" },
+        { "x", "X坐标(%)·abs", "text" },
+        { "y", "Y坐标(%)·abs", "text" },
+        { "description", "键描述", "text" },
+        { "ascii", "ASCII覆盖", "text" },
+        { "swipe_repeatable", "滑动连发", "bool" },
+    }) do
+        local field, name, kind = fd[1], fd[2], fd[3]
         local cur = getKbdValue(base .. "." .. field)
-        local init = (type(cur) == "string" and cur ~= "" and cur) or (cur ~= nil and tostring(cur) or nil)
-        addItem(gCommon, name, "text", init,
+        local init
+        if kind == "bool" then
+            init = cur == true or (type(cur) == "string" and cur:lower() == "true")
+        else
+            init = (type(cur) == "string" and cur ~= "" and cur) or (cur ~= nil and tostring(cur) or nil)
+        end
+        addItem(gCommon, name, kind, init,
             function(v)
                 local path = base .. "." .. field
-                if v == nil or v == "" then
-                    if getKbdValue(path) ~= nil then unsetKbdValue(r, k, field) end
+                if kind == "bool" then
+                    -- bool 恒写 true/false，不写字符串（真机 toboolean 按 Lua 布尔）
+                    setKbdValue(path, v == true)
+                elseif v == nil or v == "" then
+                    if getKbdValue(path) ~= nil then __flexUnset(base, r, k, field) end
                 else
                     setKbdValue(path, tostring(v))
                 end
             end, false)
     end
 
-    -- 位置与增删（动作组，不走 commit）
-    newGroup("位置增删", true)
+    -- 位置与增删（动作组，不走 commit）——flex 键无 rows 位置概念，不显示
+    if not flexMode then newGroup("位置增删", true) end
 
     -- ============ 分类按钮 + 内容区 ============
     local catBtns = {}
@@ -6568,6 +8394,14 @@ channelEditDialog = function(r, k, chId)
         local function done(v) it.v = v; paintItemBtn(btn, it) end
         if it.kind == "bool" then
             done(not it.v)
+        elseif it.kind == "showtri" then
+            -- 【r27.174】三态循环：默认(继承) → 隐藏(false) → 显示(true) → 默认(nil)
+            -- 首次点击即隐藏，便于压制"改事件后回退冒出的滑动hint"
+            local nv
+            if it.v == nil then nv = false
+            elseif it.v == false then nv = true
+            else nv = nil end
+            done(nv)
         elseif it.kind == "color" then
             colorDialog("修改 " .. it.name, type(it.v) == "number" and it.v or nil,
                 function(n) if n then done(n) end end)
@@ -6659,7 +8493,7 @@ channelEditDialog = function(r, k, chId)
     lay.addView(tip)
     lay.addView(contentBox)
 
-    dlg.setTitle(ch.name .. " · 第" .. r .. "行第" .. k .. "键")
+    dlg.setTitle(ch.name .. " · " .. (flexMode and "视图键 " .. tostring(__flexCtx.path) or ("第" .. r .. "行第" .. k .. "键")))
     local sv = ScrollView(activity); sv.addView(lay); dlg.setView(sv)
 
     local function applyAll()
@@ -6667,10 +8501,24 @@ channelEditDialog = function(r, k, chId)
         for _, it in ipairs(allItems) do
             if it.isStyle and tostring(it.v) ~= tostring(it.cur) then hasStyle = true; break end
         end
-        if hasStyle and not ensureOwnStyle(r, k) then toast("专属样式创建失败") return end
+        if hasStyle and not flexMode and not ensureOwnStyle(r, k) then toast("专属样式创建失败") return end
         local n = 0
         for _, it in ipairs(allItems) do
             if tostring(it.v) ~= tostring(it.cur) then it.commit(it.v); n = n + 1 end
+        end
+        -- 【r27.175 根治】flex/abs 键编辑后显式钉死 style 字段。
+        -- 真机 Key.java:223：mStyle = mk.get("style").optjstring(mk.get("click").optjstring("key"))。
+        -- 无显式 style 时样式名 = click 值；改 click 会让样式名漂移，原先写在旧样式名下的
+        -- hint.*.show=false 不再被读取 → Key.getHint(swipe) 回退事件 label → 四向角标全冒出。
+        -- 写回时把样式名固定为反射到的当前值(__flexCtx.stName)，click 再改也不换样式表，
+        -- show 开关持续生效。用 setKbdStyleValue：纯样式引用、不触发真机文字快照回退。
+        if flexMode and n > 0 then
+            local lockName = __flexCtx.stName or "key"
+            local stylePath = base .. ".style"
+            if getKbdValue(stylePath) ~= lockName then
+                setKbdStyleValue(stylePath, lockName)
+                n = n + 1
+            end
         end
         return n
     end
@@ -6678,11 +8526,20 @@ channelEditDialog = function(r, k, chId)
         applyAll()
         selKeyR, selKeyK = nil, nil
         dlg.dismiss()
-        renderPreview()
+        if flexMode then
+            __flexCtx.active = false
+            nextTick(function() pcall(__renderViewSkeleton) end)
+        else
+            renderPreview()
+        end
         toast("已应用 " .. ch.name .. " 的修改")
     end)
-    dlg.setButton2("取消", function() dlg.dismiss() end)
-    dlg.setButton3("整键总览", function() applyAll(); selKeyR, selKeyK = nil, nil; dlg.dismiss(); keyEditDialog(r, k) end)
+    dlg.setButton2("取消", function() __flexCtx.active = false; dlg.dismiss() end)
+    if flexMode then
+        dlg.setButton3("关闭", function() __flexCtx.active = false; dlg.dismiss() end)
+    else
+        dlg.setButton3("整键总览", function() applyAll(); selKeyR, selKeyK = nil, nil; dlg.dismiss(); keyEditDialog(r, k) end)
+    end
     showGroup(1)
     dlg.show()
 end
@@ -6729,6 +8586,309 @@ end
 --   圆角/描边    = 同一前缀的 corner_radius / stroke_width / stroke_color
 --   工具栏间距   = toolbar.elevation（真机 ToolbarView 就按它让出底部空间，缺省 2dp）
 -- 所有项只在「与打开面板时不同」才写入，没动的字段一个都不碰。
+-- 【r27.182】取出当前键盘文件的绝对路径（复用 buildWriteLines 的文件名校正）
+function __kbdAbsPath()
+    if not themeDir or not currentKbdFile then return nil end
+    local _, _, kbdFile = buildWriteLines()
+    kbdFile = kbdFile or currentKbdFile
+    return themeDir .. "/keyboards/" .. tostring(kbdFile)
+end
+
+-- 【r27.182】从源码文本抽出 require 的模块名（去注释、去重、保序）
+-- 【r27.183】宽松 require 解析：覆盖 require "x" / require("x") / require 'x' /
+-- pcall(require, "x") / pcall(function() require("x") end) 等包裹写法。
+-- 先去注释再匹配，require 与字符串之间允许 ( , 空白。去重保序。
+function __sourceRequires(src)
+    local out, seen = {}, {}
+    local clean = stripLuaComments(src or "")
+    local function add(mod)
+        if mod and mod ~= "" and not seen[mod] then seen[mod] = true; out[#out + 1] = mod end
+    end
+    -- ① 引号字面量：require"x" / require('x') / pcall(require,"x") / pcall(function()require("x")end)
+    for mod in clean:gmatch("require[%s%(,]*[\"']([^\"']+)[\"']") do add(mod) end
+    -- ② 长括号字面量：require[[x]] / require[=[x]=]
+    for _, mod in clean:gmatch("require[%s%(,]*%[(=*)%[(.-)%]%1%]") do add(mod) end
+    -- ③ 【r27.185】变量间接：local m="x"; pcall(require,m) —— 先收集字符串变量赋值，
+    --    再找 require(VAR)。用负向断言排除 == 比较（= 后紧跟 =）以免误取。
+    local varMap = {}
+    for stmt in clean:gmatch("[^\n]+") do
+        local var, lit = stmt:match("^%s*local%s+([%a_][%w_]*)%s*=%s*[\"']([^\"']+)[\"']")
+        if not var then var, lit = stmt:match("^%s*([%a_][%w_]*)%s*=%s*[\"']([^\"']+)[\"']") end
+        if var and lit then varMap[var] = lit end
+    end
+    for var in clean:gmatch("require[%s%(,]*([%a_][%w_]*)") do
+        if varMap[var] then add(varMap[var]) end
+    end
+    return out
+end
+
+-- 【r27.184】从源码提取 package.path 追加的搜索目录。真机 LuaJ 的 require 是按
+-- package.path 逐模板找模块的；主题脚本常写 `package.path = "/xxx/?.lua;" .. package.path`
+-- 把公共库放到自定义目录（如 scripts/模块/），只搜键盘目录/主题根会漏掉这些模块。
+-- 覆盖：前后拼接、单双引号、多模板 ; 分隔；取每个 `?.lua` 模板里 `?` 前的目录部分。
+-- 变量拼接（如 目录变量.."/?.lua"）无法静态求值，跳过字面量为空的段。
+function __sourcePackagePathDirs(src)
+    local dirs, seen = {}, {}
+    local clean = stripLuaComments(src or "")
+    local function addSeg(seg)
+        seg = seg:match("^%s*(.-)%s*$") or seg
+        local d = seg:match("^(.-)%?")       -- 模板 dir/?.lua → dir
+        if d then
+            d = d:gsub("%s+$", ""):gsub("/+$", "")
+            if d ~= "" and not seen[d] then seen[d] = true; dirs[#dirs + 1] = d end
+        end
+    end
+    for rhs in clean:gmatch("package%s*%.%s*path%s*=%s*([^\n]+)") do
+        for lit in rhs:gmatch("[\"']([^\"']+)[\"']") do
+            for seg in lit:gmatch("[^;]+") do addSeg(seg) end
+        end
+    end
+    return dirs
+end
+
+-- 【r27.183】递归收集 require 链：从起始源码出发，把直接 require + require 文件的
+-- 再 require（可嵌套多层）全部解析成可编辑的真实文件路径。限深 + 去重防环。
+-- 返回列表 { {path=absPath, mod=模块名, depth=层}, ... }，不含起始文件自身。
+function __collectRequireFiles(startSrc, startPath)
+    local out, seenPath = {}, {}
+    local pathDirs, seenDir = {}, {}
+    -- 【r27.184】package.path 在 require 过程中会改变，且是全局累积的：
+    --  • A 设置的目录对 A require 的 B 生效 → 进入文件时吸收它的 path 目录；
+    --  • 某模块早期解析不到、但后续文件改了 path 后应能找到 → 只在【成功】后缓存
+    --    resolvedMod，失败的不标记，path 变化后会重试（真机 package.path 语义）。
+    local resolvedMod = {}
+    if startPath then seenPath[startPath] = true end
+    local function absorbDirs(src)
+        for _, d in ipairs(__sourcePackagePathDirs(src)) do
+            if not seenDir[d] then seenDir[d] = true; pathDirs[#pathDirs + 1] = d end
+        end
+    end
+    absorbDirs(startSrc)
+    local function walk(src, depth)
+        if depth > 8 then return end
+        for _, mod in ipairs(__sourceRequires(src)) do
+            local mp = resolvedMod[mod]
+            if mp == nil then
+                mp = __tsResolveModuleFile(mod, pathDirs)
+                if mp then resolvedMod[mod] = mp end
+            end
+            if mp and not seenPath[mp] then
+                seenPath[mp] = true
+                out[#out + 1] = { path = mp, mod = mod, depth = depth }
+                -- 递归读该文件源码，继续展开它的 require（并吸收它追加的 path 目录）
+                local sub = readFile(mp)
+                if sub then absorbDirs(sub); walk(sub, depth + 1) end
+            end
+        end
+    end
+    walk(startSrc or "", 1)
+    return out
+end
+
+-- 【r27.184】源码编辑页 require 列表缓存：首次从键盘入口展开后固定这份列表；
+-- 点击某个 require 文件跳转时复用同一份，不再重新递归查找（列表保持不变）。
+_G.__srcReqCache = nil
+function __getSrcReqCache(src, path, force)
+    if force or not _G.__srcReqCache then
+        local files = __collectRequireFiles(src, path)
+        local directMods = __sourceRequires(src)
+        local resolvedMods = {}
+        for _, rf in ipairs(files) do resolvedMods[rf.mod] = true end
+        _G.__srcReqCache = { files = files, directMods = directMods, resolvedMods = resolvedMods }
+    end
+    return _G.__srcReqCache
+end
+
+-- 【r27.180/182】整段源码编辑：读取任意 lua 文件原文，纯文本编辑后整文件覆盖写回。
+-- path 省略=当前键盘文件；显式传入=require 的公共库文件。
+-- 顶部列出该文件 require 的所有模块，点击即跳转到对应文件编辑。
+function kbdSourceEditDialog(path)
+    if not themeDir then toast("请先选择主题") return end
+    local startIsKbd = (path == nil)
+    if startIsKbd then
+        path = __kbdAbsPath()
+        if not path then toast("请先选择键盘") return end
+    end
+    -- 当前键盘名（固定）：用于 require 按钮行里"◀当前键盘"文字
+    local kbdName = "当前键盘"
+    pcall(function()
+        local kp = __kbdAbsPath()
+        if kp then kbdName = tostring(kp):match("([^/]+)$") or "当前键盘" end
+    end)
+
+    -- 【r27.203】可变当前状态：切换 require 文件时原地更新，写回闭包读这里而非固定局部变量。
+    -- 这样点 require 按钮不再关闭弹窗重建，只换文本/标题/按钮高亮（见 switchTo）。
+    local curPath, curSrc, curIsKbd, curName, curText
+    local dialogCtx = nil
+
+    local function loadState(p, isKbd)
+        local src = readFile(p)
+        if not src then return nil end
+        local name = tostring(p):match("([^/]+)$") or tostring(p)
+        return {
+            path = p, src = src, isKbd = isKbd and true or false, name = name,
+            text = fullFileEdits[p] or src,
+        }
+    end
+
+    local st = loadState(path, startIsKbd)
+    if not st then
+        toast("读不到文件：" .. tostring(path))
+        if not startIsKbd then toast("该文件可能是输入法内置库（不在主题目录），无法编辑") end
+        return
+    end
+    curPath, curSrc, curIsKbd, curName, curText = st.path, st.src, st.isKbd, st.name, st.text
+
+    -- 写回：读取【当前】状态（切换文件后指向新文件，而非进入时的旧文件）
+    local function onWrite(s)
+        local fpath, fsrc, fisKbd, fname = curPath, curSrc, curIsKbd, curName
+        if s == fsrc and fullFileEdits[fpath] == nil then toast("与原文一致，未产生改动"); return false end
+        if s == fsrc and fullFileEdits[fpath] ~= nil then
+            fullFileEdits[fpath] = nil
+            if fisKbd then kbdFullOverride = nil; kbdEdits = {}; kbdOps = {} end
+            markDirty(1); pcall(refreshDirty)
+            curText = fsrc
+            toast("已恢复为原文件定义"); return
+        end
+        local opens = select(2, s:gsub("{", "")); local closes = select(2, s:gsub("}", ""))
+        if opens ~= closes then
+            toast("花括号不配对（" .. opens .. "/" .. closes .. "），请检查后重试")
+            return false
+        end
+        if fisKbd then
+            kbdFullOverride = s
+            kbdEdits = {}; kbdOps = {}   -- 整段覆盖与逐项编辑互斥
+            fullFileEdits[fpath] = nil    -- 键盘文件走 kbdFull，不重复进映射
+        else
+            fullFileEdits[fpath] = s
+        end
+        curText = s
+        markDirty(1); pcall(refreshDirty)
+        toast("已记录整段源码（保存主题时整文件覆盖 " .. fname .. "）")
+    end
+    local function onRestore()
+        local fpath, fisKbd = curPath, curIsKbd
+        -- 键盘文件走 kbdFullOverride，公共库走 fullFileEdits
+        local hasEdit = fisKbd and (kbdFullOverride ~= nil) or (fullFileEdits[fpath] ~= nil)
+        if not hasEdit then toast("当前就是原文件") return end
+        fullFileEdits[fpath] = nil
+        if fisKbd then kbdFullOverride = nil end
+        curText = curSrc
+        markDirty(1); pcall(refreshDirty)
+        toast("已恢复为磁盘原文件")
+    end
+
+    -- require 列表缓存：从键盘入口首次进入时建立，切换文件复用同一份（列表保持不变、不重复查找）
+    local cache = __getSrcReqCache(curSrc, curPath, startIsKbd)
+    local reqFiles = cache.files
+    local directMods = cache.directMods
+    local resolvedMods = cache.resolvedMods
+
+    local reqButtons = {}   -- 用于切换后刷新"当前文件"高亮
+    local function refreshReqButtons()
+        for _, item in ipairs(reqButtons) do
+            local b, rf = item.btn, item.rf
+            local isCurrent = (not curIsKbd) and tostring(rf.path) == tostring(curPath)
+            pcall(function()
+                if isCurrent then
+                    b.setText("◀ " .. kbdName); b.setTextColor(0xFF79C0FF)
+                else
+                    local indent = rf.depth > 1 and ("↳ " .. string.rep(" ", math.min(rf.depth - 1, 4))) or ""
+                    b.setText(indent .. rf.mod); b.setTextColor(0xFFC9D1D9)
+                end
+            end)
+        end
+    end
+
+    -- 【r27.203】就地切换文件：不关弹窗、不重建视图，只换文本/标题/按钮高亮。
+    -- newPath=nil 表示切回当前键盘；其余切到对应 require 文件。
+    local function switchTo(newPath)
+        local isKbd = (newPath == nil)
+        local abs = isKbd and __kbdAbsPath() or newPath
+        if not abs then toast("请先选择键盘") return end
+        local src = readFile(abs)
+        if not src then
+            toast("读不到文件：" .. tostring(abs))
+            if not isKbd then toast("该文件可能是输入法内置库（不在主题目录），无法编辑") end
+            return
+        end
+        if dialogCtx and dialogCtx.getText() ~= curText then
+            toast("提示：当前未写入的修改已丢弃")
+        end
+        local name = tostring(abs):match("([^/]+)$") or tostring(abs)
+        local text = fullFileEdits[abs] or src
+        -- 更新可变状态（写回闭包随后读到新目标）
+        curPath, curSrc, curIsKbd, curName, curText = abs, src, isKbd, name, text
+        if dialogCtx then
+            pcall(function() dialogCtx.setText(text) end)
+            pcall(function() dialogCtx.setTitle(name) end)
+        end
+        pcall(refreshReqButtons)
+        -- 滚回顶部：切到新文件后从第一行开始看，避免沿用旧文件的滚动位置
+        nextTick(function()
+            pcall(function() if __tsEditorScroll then __tsEditorScroll.scrollTo(0, 0) end end)
+            pcall(function() if __tsEditorHSv then __tsEditorHSv.scrollTo(0, 0) end end)
+        end)
+    end
+
+    local topView = function(lay, ctx)
+        dialogCtx = ctx         -- 保存 ctx，供 switchTo / 写入后提示使用
+        ctx.switchTo = switchTo -- 暴露给可能的其他入口
+        -- 单行横向滚动的 require 按钮行，固定约 38dp 高
+        local hsv = HorizontalScrollView(activity)
+        local row = LinearLayout(activity)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        row.setGravity(Gravity.CENTER_VERTICAL)
+        for _, rf in ipairs(reqFiles) do
+            local b = Button(activity)
+            b.setAllCaps(false); b.setTextSize(10)
+            reqButtons[#reqButtons + 1] = { btn = b, rf = rf }
+            b.onClick = function()
+                -- 点的正是当前正在编辑的 require 文件 → 切回键盘；否则切到该文件
+                -- 【r27.204】不能用 `isCurrent and nil or rf.path`：Lua 里 true and nil = nil，
+                -- nil or rf.path 又变回 rf.path，导致永远切不回键盘。必须显式 if。
+                local isCurrent = (not curIsKbd) and tostring(rf.path) == tostring(curPath)
+                if isCurrent then switchTo(nil) else switchTo(rf.path) end
+            end
+            row.addView(b, LinearLayout.LayoutParams(-2, -2))
+        end
+        -- 解析不到文件的直接模块：灰显，点了只提示
+        for _, mod in ipairs(directMods) do
+            if not resolvedMods[mod] then
+                local b = Button(activity)
+                b.setAllCaps(false); b.setTextSize(10); b.setTextColor(0xFF8B949E)
+                b.setText(mod .. " ✗未找到（可能内置库）")
+                b.onClick = function() toast("未找到模块文件：" .. mod) end
+                row.addView(b, LinearLayout.LayoutParams(-2, -2))
+            end
+        end
+        refreshReqButtons()
+        hsv.addView(row)
+        lay.addView(hsv, LinearLayout.LayoutParams(-1, dp(38)))
+    end
+
+    codeEditDialog({
+        -- 【r27.190】标题精简为文件名；工具入口移到标题右侧 ⋮ 菜单
+        title = curName,
+        -- 【r27.188】去掉顶部提示说明，腾出的空间给编辑区（不再传 tipText）
+        text = curText,
+        minLines = 18, heightDp = (curIsKbd and 440 or 400), textSize = 12,
+        lineNumbers = true,   -- 【r27.186】源码编辑框左侧显示行号
+        tools = true, fullScreen = true,  -- 【r27.187】搜索/替换/跳行 + 占满屏幕
+        topView = topView,
+        -- 【r27.208】重载图标：重新从磁盘读当前文件覆盖编辑框（复用 switchTo 保证状态/标题/高亮一致）
+        -- 注意：不能用 `curIsKbd and nil or curPath`（Lua 里 nil 会被 or 回退成 curPath），必须显式分支。
+        onReload = function()
+            if curIsKbd then switchTo(nil) else switchTo(curPath) end
+        end,
+        buttons = {
+            { label = "写入", fn = onWrite },
+            { label = "恢复原文件", fn = onRestore },
+            { label = "取消", fn = function() end },
+        },
+    })
+end
+
 -- 键盘调整：分类-项目按钮界面，与按键编辑面板同款
 function kbdSettingsDialog()
     if not kbdEnv then toast("未加载键盘") return end
@@ -6783,6 +8943,17 @@ function kbdSettingsDialog()
         it.commit = function(v) setKbdTop(fd[1], v) end
         gMisc.items[#gMisc.items + 1] = it; allItems[#allItems + 1] = it
     end
+    -- 【r27.179】顶层开关：真机 KeyboardView.java 读 globals.get("ascii_mode")/("lock")。
+    --   ascii_mode=进入键盘即 ASCII 状态；lock=真机切换键盘对话框里显示此键盘。
+    for _, fd in ipairs({ { "ascii_mode", "进入即ASCII", false }, { "lock", "lock(显示在真机键盘列表)", true } }) do
+        local field, name, dflt = fd[1], fd[2], fd[3]
+        local c = getKbdValue(field)
+        if type(c) ~= "boolean" then c = kbdEnv[field] end
+        if type(c) ~= "boolean" then c = dflt end
+        local it = { name = name, kind = "bool", cur = c, v = c }
+        it.commit = function(v) setKbdTop(field, v == true) end
+        gMisc.items[#gMisc.items + 1] = it; allItems[#allItems + 1] = it
+    end
 
     -- 候选栏入口（动作项）：打开子面板前先关掉本面板（避免叠窗）
     local gMore = grp("候选栏")
@@ -6792,6 +8963,14 @@ function kbdSettingsDialog()
         onClick = function()
             pcall(function() if myDlg then myDlg.dismiss() end end)
             candidateSettingsDialog()
+        end,
+    }
+    -- 【r27.180】整段源码编辑入口：与逐项编辑互斥，写入后整文件覆盖
+    gMore.items[#gMore.items + 1] = {
+        name = "键盘源码整段编辑 →", isAction = true,
+        onClick = function()
+            pcall(function() if myDlg then myDlg.dismiss() end end)
+            kbdSourceEditDialog()
         end,
     }
 
@@ -6822,41 +9001,8 @@ function toolbarSettingsDialog()
     local lay = LinearLayout(activity)
     lay.setOrientation(LinearLayout.VERTICAL)
     lay.setPadding(dp(14), dp(6), dp(14), dp(6))
-    local function lab(t)
-        local tv = TextView(activity)
-        tv.setText(t); tv.setTextSize(11); tv.setTextColor(0xFF8B949E)
-        tv.setPadding(0, dp(8), 0, dp(2)); lay.addView(tv)
-    end
-    local function numEdit(v, hint)
-        local et = EditText(activity)
-        et.setSingleLine(true); et.setInputType(2)
-        et.setText(v ~= nil and tostring(v) or ""); et.setHint(hint or "")
-        lay.addView(et, LinearLayout.LayoutParams(-1, -2)); return et
-    end
-    local function colorBtn(path, label)
-        local st = { value = tonumber(getValue(path)) }
-        local b = Button(activity); b.setAllCaps(false); b.setTextSize(11)
-        local function paint()
-            local n = st.value
-            if type(n) == "number" then
-                b.setText(label .. "  " .. string.format("#%08X", n))
-                pcall(function() b.setBackgroundColor(n) end)
-                local lum = ((math.floor(n / 0x10000) % 0x100) * 299
-                    + (math.floor(n / 0x100) % 0x100) * 587 + (n % 0x100) * 114) / 1000
-                pcall(function() b.setTextColor(lum > 128 and 0xFF000000 or 0xFFFFFFFF) end)
-            else
-                b.setText(label .. "  未设置（跟随继承）")
-                pcall(function() b.setBackgroundColor(0xFF30363D) end)
-                pcall(function() b.setTextColor(0xFF8B949E) end)
-            end
-        end
-        paint()
-        b.onClick = function()
-            colorDialog("选择" .. label, type(st.value) == "number" and st.value or nil,
-                function(v) if v then st.value = v; paint() end end)
-        end
-        lay.addView(b, LinearLayout.LayoutParams(-1, -2)); return st
-    end
+    local H = mkDialogFieldHelpers(lay)
+    local lab, numEdit, colorBtn = H.lab, H.numEdit, H.colorBtn
 
     lab("工具栏背景色 toolbar.background（图片请在样式编辑里填）")
     local bgColor = colorBtn("toolbar.background", "工具栏背景色")
@@ -6883,32 +9029,27 @@ function toolbarSettingsDialog()
     local hColor = colorBtn("toolbar.hide.text_color", "隐藏键文字色")
     local hBgColor = colorBtn("toolbar.hide.background", "隐藏键背景色")
 
+    -- 【r27.179】方案切换键开关：真机 ToolbarView 读 toolbar.schema_switches。
+    local ssInit = getValue("toolbar.schema_switches")
+    if type(ssInit) ~= "boolean" then ssInit = ssInit == true or tostring(ssInit):lower() == "true" end
+    local ssState = { value = ssInit }
+    local ssBtn = Button(activity)
+    ssBtn.setAllCaps(false); ssBtn.setTextSize(11)
+    local function paintSs()
+        ssBtn.setText("方案切换键 toolbar.schema_switches：" .. (ssState.value and "显示" or "不显示"))
+    end
+    paintSs()
+    ssBtn.onClick = function() ssState.value = not ssState.value; paintSs() end
+    lay.addView(ssBtn, LinearLayout.LayoutParams(-1, -2))
+
     local sv = ScrollView(activity); sv.addView(lay)
     local dlg = LuaDialog(activity)
     dlg.setTitle("工具栏样式设置")
     dlg.setView(sv)
     dlg.setButton("应用", function()
-        local n = 0
-        local function applyNum(path, et)
-            local init = tonumber(getValue(path))
-            local v = tonumber(tostring(et.getText()):match("[-%d%.]+") or "")
-            if v and v ~= init then setValue(path, v); n = n + 1 end
-        end
-        local function applyColor(path, st)
-            local v = st.value
-            if v ~= tonumber(getValue(path)) then
-                if type(v) == "number" then setValue(path, v) else unsetStyleValue(path) end
-                n = n + 1
-            end
-        end
-        local function applyText(path, et)
-            local s = tostring(et.getText())
-            local init = getValue(path)
-            if s ~= tostring(init or "") then
-                if s == "" then unsetStyleValue(path) else setValue(path, s) end
-                n = n + 1
-            end
-        end
+        local cnt = { n = 0 }
+        local A = mkDialogApplyHelpers(cnt)
+        local applyNum, applyColor, applyText = A.applyNum, A.applyColor, A.applyText
         applyColor("toolbar.background", bgColor)
         applyNum("toolbar.elevation", elevationEt)
         applyNum("toolbar.key.text_size", kTsEt)
@@ -6919,8 +9060,9 @@ function toolbarSettingsDialog()
         applyNum("toolbar.hide.text_size", hTsEt)
         applyColor("toolbar.hide.text_color", hColor)
         applyColor("toolbar.hide.background", hBgColor)
+        if ssState.value ~= ssInit then setValue("toolbar.schema_switches", ssState.value); cnt.n = cnt.n + 1 end
         dlg.dismiss(); renderPreview()
-        toast(n > 0 and ("已应用 " .. n .. " 项工具栏样式（保存主题时写入）") or "没有修改任何项")
+        toast(cnt.n > 0 and ("已应用 " .. cnt.n .. " 项工具栏样式（保存主题时写入）") or "没有修改任何项")
     end)
     dlg.setButton("按键列表", function()
         dlg.dismiss()
@@ -7496,12 +9638,21 @@ function exportPrepare(newName, inPlace)
 
     local styleLines, kbdLines, kbdFile = buildWriteLines()
     local hasMainData = (next(mainDataEdits) ~= nil or next(mainDataRemove) ~= nil)
+    local hasFullKbd = kbdFullOverride ~= nil
+    -- 【r27.182】require 公共库等任意文件整段覆盖（排除键盘文件，它走 kbdFull）
+    local kbdAbs = __kbdAbsPath()
+    local fullFiles = {}
+    for p, text in pairs(fullFileEdits) do
+        if p ~= kbdAbs then fullFiles[p] = text end
+    end
+    local hasFullFiles = next(fullFiles) ~= nil
     exlog("prepared styleLines=" .. #styleLines .. " kbdLines=" .. #kbdLines
-        .. " kbdFile=" .. tostring(kbdFile) .. " mainData=" .. tostring(hasMainData))
-    if #styleLines == 0 and #kbdLines == 0 and not hasMainData then
+        .. " kbdFile=" .. tostring(kbdFile) .. " mainData=" .. tostring(hasMainData)
+        .. " fullKbd=" .. tostring(hasFullKbd) .. " fullFiles=" .. tostring(hasFullFiles))
+    if #styleLines == 0 and #kbdLines == 0 and not hasMainData and not hasFullKbd and not hasFullFiles then
         return nil, "没有可写入的改动"
     end
-    if #kbdLines > 0 and not kbdFile then
+    if (#kbdLines > 0 or hasFullKbd) and not kbdFile then
         return nil, "找不到当前键盘文件，无法写入键盘改动"
     end
 
@@ -7525,6 +9676,8 @@ function exportPrepare(newName, inPlace)
         name = newName, dst = dst, files = files, inPlace = inPlace,
         styleLines = styleLines, kbdLines = kbdLines,
         kbdFile = kbdFile, variant = currentVariant,
+        kbdFull = kbdFullOverride,   -- 【r27.180】整段源码文本（非 nil 走整文件覆盖）
+        fullFiles = fullFiles, themeDir = themeDir,  -- 【r27.182】require 文件整段覆盖（absPath->text）
         mainFields = mainFields, mainRemoves = mainRemoves,
         fps = fps,
         idx = 1, t0 = nowMs(),
@@ -7614,15 +9767,36 @@ function exportCommit(ctx)
         end
     end
 
-    if #ctx.kbdLines > 0 and ctx.kbdFile then
+    if ctx.kbdFull and ctx.kbdFile then
+        -- 【r27.180】整段源码：整文件覆盖，不走生成块（文本里可能含 require/注释块）
+        local kbdTarget = dst .. "/keyboards/" .. ctx.kbdFile
+        if ctx.inPlace then backupFileQuiet(kbdTarget) end
+        pcall(writeFile, kbdTarget, ctx.kbdFull)
+    elseif #ctx.kbdLines > 0 and ctx.kbdFile then
         local kbdTarget = dst .. "/keyboards/" .. ctx.kbdFile
         if ctx.inPlace then backupFileQuiet(kbdTarget) end
         upsertBlockTo(kbdTarget, ctx.kbdLines)
     end
 
+    -- 【r27.182】require 公共库等任意文件整段覆盖：整文件写回，不走生成块。
+    -- 覆盖保存写原路径；另存新主题则把 themeDir 前缀替换为 dst（整目录复制已含这些文件）。
+    local fullFileWrite = 0
+    if ctx.fullFiles then
+        for absPath, text in pairs(ctx.fullFiles) do
+            local target = absPath
+            if not ctx.inPlace and ctx.themeDir and absPath:sub(1, #ctx.themeDir) == ctx.themeDir then
+                target = dst .. absPath:sub(#ctx.themeDir + 1)
+            end
+            if ctx.inPlace then backupFileQuiet(target) end
+            if pcall(writeFile, target, text) then fullFileWrite = fullFileWrite + 1 end
+        end
+    end
+
+    local fullKbdWrite = ctx.kbdFull and 1 or 0
     exlog("commit done style=" .. tostring(#ctx.styleLines) .. " kbd=" .. tostring(#ctx.kbdLines)
-        .. " mainData=" .. tostring(mainWriteCount))
-    ctx.writes = #ctx.styleLines + #ctx.kbdLines + mainWriteCount
+        .. " mainData=" .. tostring(mainWriteCount) .. " fullKbd=" .. tostring(fullKbdWrite)
+        .. " fullFiles=" .. tostring(fullFileWrite))
+    ctx.writes = #ctx.styleLines + #ctx.kbdLines + mainWriteCount + fullKbdWrite + fullFileWrite
 
     -- 回读验证：确认生成块确实写进了目标文件
     pcall(function()
@@ -7648,6 +9822,8 @@ function resetEditsAfterSave()
     newStyleTables = {}
     mainDataEdits = {}
     mainDataRemove = {}
+    kbdFullOverride = nil   -- 【r27.180】整段源码已落盘，清标记
+    fullFileEdits = {}      -- 【r27.182】require 文件整段覆盖已落盘
     dirtyCount = 0
     pcall(refreshDirty)
 end
@@ -7667,18 +9843,62 @@ local function setExportStatus(s)
     pcall(function() tv.setVisibility(0); tv.setText(s) end)
 end
 
+-- 【r27.152】重应用主题 —— 修复 r27.151「只调 ThemeManager.setTheme 不生效」。
+-- 真机切主题的官方链（见 ThemeDialog → TrimeService.setTheme，trime2 源码）：
+--   ① ThemeManager.setTheme(theme)   重新执行主题脚本、重建 mGlobals/mColor、写偏好
+--   ② mRootInputView.setTheme(theme) removeAllViews()+initView() —— 重建当前键盘视图
+-- r27.151 只做了①：主题数据和偏好变了，但正在显示的键盘没重建 → 看起来"没生效"。
+-- 因此改为直接调 TrimeService.getInstance().setTheme(name)（真机入口，①②一起做）。
+-- 拿不到 Service 实例（输入法未运行）时降级到①，至少偏好已写入，下次弹键盘生效。
+-- 全程 pcall + 把真实异常写进诊断日志，方便定位。
+local function reapplyTheme(name)
+    local target = tostring(name or "")
+    if target == "" then
+        pcall(function() target = tostring(Config.getTheme() or "") end)
+    end
+    local ok, err, how = false, "", ""
+    exlog("REAPPLY BEGIN target=" .. tostring(target))
+    -- 主路径：真机官方入口（一次完成"重载主题 + 重建键盘视图"）
+    local okCall, cErr = pcall(function()
+        local Svc = luajava.bindClass("com.osfans.trime.TrimeService")
+        if not Svc then error("无法绑定 TrimeService 类") end
+        local inst = Svc.getInstance()
+        if not inst then error("输入法服务未运行（getInstance 为 nil）") end
+        inst.setTheme(target)
+    end)
+    if okCall then
+        ok, how = true, "TrimeService.setTheme（完整重建）"
+    else
+        -- 降级：只更新主题全局状态与偏好（键盘下次显示/输入法重启时生效）
+        local ok2, e2 = pcall(function()
+            local TM = luajava.bindClass("com.osfans.trime.theme.ThemeManager")
+            if not TM then error("ThemeManager 不可用") end
+            TM.setTheme(target)
+        end)
+        if ok2 then
+            ok, how = true, "ThemeManager.setTheme（降级：键盘下次显示时生效）"
+        else
+            err = "主路径失败：" .. tostring(cErr) .. "；降级失败：" .. tostring(e2)
+        end
+    end
+    return ok, err, target, how
+end
+
 local function exportFinish(ok, msg, ctx)
     exporting = false
     exportCtx = nil
     exportKeep.batch = nil
     local ms = ctx and (nowMs() - (ctx.t0 or nowMs())) or 0
     local text
+    local doReapply = ok and ctx and ctx.reapply  -- 【r27.151】本次保存是否要求重应用
     if ok and ctx then
         exlog("FINISH ok ms=" .. tostring(ms) .. " files=" .. tostring(#ctx.files))
         if ctx.inPlace then
+            local tail = doReapply and "正在重应用主题…"
+                                    or "重启输入法或重新切换主题后生效。"
             text = "✓ 已保存到原主题：" .. tostring(ctx.name)
                 .. "（" .. tostring(ctx.writes or 0) .. " 项改动 / " .. tostring(ms) .. " ms）\n"
-                .. tostring(ctx.dst) .. "\n重启输入法或重新切换主题后生效。"
+                .. tostring(ctx.dst) .. "\n" .. tail
         else
             text = "✓ 新主题已生成：" .. tostring(ctx.name)
                 .. "（" .. tostring(#ctx.files) .. " 文件 / " .. tostring(ms) .. " ms）\n"
@@ -7695,6 +9915,31 @@ local function exportFinish(ok, msg, ctx)
     local okPost = pcall(function() uiHandler.postDelayed(exportKeep.finishUi, 400) end)
     if not okPost then
         pcall(exportKeep.finishUi)
+    end
+    -- 【r27.152】保存成功且勾了重应用：在状态刷新之后再调 setTheme（loadfile 较重，
+    -- 避开写盘/刷状态的同一处理栈），完成后把结果显示到状态行。
+    if doReapply then
+        exportKeep.reapplyJob = function()
+            local rOk, rErr, target, how = reapplyTheme(ctx.name)
+            exlog("REAPPLY ok=" .. tostring(rOk) .. " target=" .. tostring(target)
+                .. " how=" .. tostring(how) .. " err=" .. tostring(rErr))
+            local resultText
+            if rOk then
+                local tail = tostring(how):find("完整重建", 1, true)
+                    and "样式与键盘已即时重建，无需重启输入法。"
+                    or "主题数据已更新，键盘下次显示时生效。"
+                resultText = "✓ 已保存并重应用主题：" .. tostring(target)
+                    .. "（" .. tostring(ctx.writes or 0) .. " 项改动 / " .. tostring(ms) .. " ms）\n"
+                    .. tail
+            else
+                resultText = "✓ 已保存主题：" .. tostring(target)
+                    .. "\n但重应用失败：" .. tostring(rErr) .. "（请手动切换主题或重启输入法）"
+            end
+            setExportStatus(resultText)
+            pcall(function() toast(rOk and ("已重应用主题：" .. tostring(target)) or ("重应用失败：" .. tostring(rErr))) end)
+        end
+        local okRe = pcall(function() uiHandler.postDelayed(exportKeep.reapplyJob, 1000) end)
+        if not okRe then pcall(exportKeep.reapplyJob) end
     end
 end
 
@@ -7731,7 +9976,8 @@ function exportCopyBatch(ctx)
 end
 
 -- 统一入口：准备 →（覆盖：直接写回）/（新主题：异步复制 → 写回）→ 状态行提示
-function exportRunAsync(newName, inPlace)
+-- 【r27.151】reapply=true 时保存成功后自动重应用主题（仅覆盖原主题用）。
+function exportRunAsync(newName, inPlace, reapply)
     if exporting then pcall(toast, "正在保存，请稍候…") return end
     -- pcall 包住准备阶段：这里的任何 Lua/Java 异常若逃到 Handler 的 Runnable，
     -- 会变成 Java 线程未捕获异常，直接杀死整个进程（现象就是"输入法闪退重启"）。
@@ -7748,6 +9994,7 @@ function exportRunAsync(newName, inPlace)
     end
     exporting = true
     exportCtx = ctx
+    ctx.reapply = (reapply == true) and (ctx.inPlace == true)  -- 【r27.151】仅覆盖保存支持重应用
 
     -- 覆盖原主题：不需要复制任何文件，写完几个文件就是几十毫秒的事。
     -- 仍然分一轮消息去执行，避免在按钮/对话框的事件栈里做写盘。
@@ -7803,16 +10050,28 @@ function saveThemeDialog()
     if dirtyCount == 0 then pcall(toast, "尚无修改，请先编辑按键或样式") return end
     listDialog("保存主题（当前：" .. tostring(currentTheme) .. "）", {
         "覆盖原主题（直接写入当前主题文件）",
+        "覆盖原主题并重应用（保存后立即生效）",
         "生成新主题（另存副本）",
     }, function(choice)
-        if choice and choice:find("覆盖原主题", 1, true) then
+        if choice and choice:find("覆盖原主题并重应用", 1, true) then
+            nextTick(function()
+                listDialog("确认覆盖并重应用主题？", {
+                    "确认并立即生效：" .. tostring(currentTheme),
+                    "取消",
+                }, function(c2)
+                    if c2 and c2:find("确认并立即生效", 1, true) then
+                        nextTick(function() exportRunAsync(currentTheme, true, true) end)
+                    end
+                end)
+            end)
+        elseif choice and choice:find("覆盖原主题", 1, true) then
             nextTick(function()
                 listDialog("确认覆盖原主题？", {
                     "确认覆盖：" .. tostring(currentTheme),
                     "取消",
                 }, function(c2)
                     if c2 and c2:find("确认覆盖", 1, true) then
-                        nextTick(function() exportRunAsync(currentTheme, true) end)
+                        nextTick(function() exportRunAsync(currentTheme, true, false) end)
                     end
                 end)
             end)
@@ -7820,12 +10079,347 @@ function saveThemeDialog()
             nextTick(function()
                 inputDialog("生成新主题", "输入新主题文件夹名",
                     tostring(currentTheme) .. "-改", function(name)
-                        nextTick(function() exportRunAsync(name, false) end)
+                        nextTick(function() exportRunAsync(name, false, false) end)
                     end)
             end)
         end
     end)
 end
+-- ========== 切换主题 / 配色 / 键盘（r27.162：全局函数版，不新增顶层 local）==========
+-- 关键：r27.153 用 local function 定义了 4 个函数，多出的顶层 local 触发 luaj 加载期 NPE。
+-- 全部改为全局函数（function 名不带 local）；函数体内的 local 属于各自栈帧，不占主 chunk。
+-- 真机源码 TrimeService.java 三个 public 实例方法，与设置界面切主题完全同源：
+--   setTheme(id)    = ThemeManager.setTheme（重载数据+写偏好） + RootInputView.setTheme（重建视图）
+--   setStyle(id)    = ThemeManager.setStyle（重载配色+写偏好） + RootInputView.setStyle
+--   setKeyboard(id) = RootInputView.setKeyboard（重建键盘视图）
+-- 全部必须在【主线程】执行（View 操作），否则抛 CalledFromWrongThreadException。
+function __tsApplyOnMain(action, done)
+    local function job()
+        local ok, err = pcall(action)
+        pcall(function() exlog("SWITCH job ok=" .. tostring(ok) .. " err=" .. tostring(err)) end)
+        if done then pcall(function() uiHandler.postDelayed(done, 600) end) end
+    end
+    local onMain = false
+    pcall(function()
+        local T = luajava.bindClass("java.lang.Thread")
+        onMain = (tostring(T.currentThread().getName()) == "main")
+    end)
+    if onMain then
+        pcall(job)
+    else
+        local posted = pcall(function() uiHandler.post(job) end)
+        if not posted then pcall(job) end
+    end
+end
+
+function __tsDoSwitchTheme()
+    local themes = listThemes()
+    if #themes == 0 then toast("未找到主题列表") return end
+    local cur = nil
+    pcall(function() cur = Config.getTheme() end)
+    listDialog("切换主题（当前：" .. tostring(cur) .. "）", themes, function(id)
+        if not id then return end
+        nextTick(function()
+            __tsApplyOnMain(function()
+                Config.setTheme(id)
+                local Svc = luajava.bindClass("com.osfans.trime.TrimeService")
+                local svc = Svc.getInstance()
+                if not svc then error("输入法服务未运行") end
+                svc.setTheme(id)
+            end, function()
+                loadTheme(id)
+                if _G.__refreshStatus then pcall(_G.__refreshStatus) end
+                toast("已切换主题：" .. tostring(id))
+            end)
+        end)
+    end)
+end
+
+function __tsDoSwitchStyle()
+    local variants = listVariants(currentTheme)
+    if #variants == 0 then toast("未找到配色列表") return end
+    local cur = nil
+    pcall(function() cur = Config.getStyle() end)
+    listDialog("切换配色（当前：" .. tostring(cur) .. "）", variants, function(id)
+        if not id then return end
+        nextTick(function()
+            __tsApplyOnMain(function()
+                Config.setStyle(id)
+                local Svc = luajava.bindClass("com.osfans.trime.TrimeService")
+                local svc = Svc.getInstance()
+                if svc then svc.setStyle(id) end
+            end, function()
+                loadTheme(currentTheme)
+                if _G.__refreshStatus then pcall(_G.__refreshStatus) end
+                toast("已切换配色：" .. tostring(id))
+            end)
+        end)
+    end)
+end
+
+-- r27.163：键盘列表按真机 dialog/KeyboardDialog.java 完整复刻——
+--   数据源 = Config.getKeyboards()（真机当前主题的 keyboards 目录，非编辑中的主题）
+--   过滤   = 只显示脚本 lock 为真、且解析出 name 的键盘（真机 env.get("lock").toboolean() + name 是字符串）
+--   显示   = name .. " (" .. id .. ")"，id = 文件名 replace(".lua","")
+--   排序   = Collator.getInstance(Locale.getDefault()) 按显示名本地化排序；首项插入 ("","自动匹配")
+-- 全部为全局函数：函数名不占主 chunk local；函数体内 local 属各自栈帧，与顶层无关。
+-- 从一份 Lua 源码（已去注释）里读行首的 name/lock，并抽出它 require 的模块名。
+-- 【r27.168】真机 KeyboardDialog 是【执行整个脚本】后读 env.lock，而键盘脚本常把
+--   lock/name 定义在 require 的公共模块里（如 require "键位" 里 lock=true）。旧版只读
+--   单文件行首 → 漏掉 require 的 lock → 这些键盘被误过滤，列表与真机不符。
+function __tsScanLuaMeta(s, out)
+    out.name = out.name or s:match("name%s*=%s*[\"']([^\"']*)[\"']")
+    for line in s:gmatch("[^\n]+") do
+        local lk = line:match("^%s*lock%s*=%s*([%w]+)")
+        if lk and (tostring(lk):lower() == "true" or tostring(lk) == "1") then out.locked = true end
+        -- require "mod" / require("mod") / require 'mod'
+        local mod = line:match("require%s*[\"']([^\"']+)[\"']")
+        if mod then out.reqs[#out.reqs + 1] = mod end
+    end
+end
+
+-- 【r27.188】在 root 下递归找相对路径 fname（含子目录），带目录访问预算防卡。
+-- dir 传入时只搜该子目录；depth>6 或预算耗尽返回 nil。
+function __tsFindLuaRec(fname, depth, dir, budget)
+    depth = depth or 0
+    if depth > 6 then return nil end
+    if not budget or budget.n <= 0 then return nil end
+    local dirs
+    if dir then
+        dirs = { dir }
+    else
+        -- 由调用方传入根；这里 dir 为空时不自行建根（避免重复）
+        return nil
+    end
+    for _, root in ipairs(dirs) do
+        budget.n = budget.n - 1
+        if budget.n <= 0 then return nil end
+        local p = root .. "/" .. fname
+        if fileExists(p) then return p end
+    end
+    for _, root in ipairs(dirs) do
+        local okL, names = pcall(listDir, root)
+        if okL and names then
+            for _, nm in ipairs(names) do
+                if budget.n <= 0 then return nil end
+                local sub = root .. "/" .. nm
+                local okS, isd = pcall(isDir, sub)
+                if okS and isd then
+                    local r = __tsFindLuaRec(fname, depth + 1, sub, budget)
+                    if r then return r end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function __tsResolveModuleFile(mod, extraDirs)
+    -- 模块名 → 候选路径：点号转 /（模块.gesture_module → 模块/gesture_module.lua），
+    -- 同时保留"点号即文件名"的写法（模块.gesture_module.lua）与裸文件名回退。
+    -- 键盘目录优先，其次主题根（对齐 buildKeyboardDataEnv finder）。
+    -- 【r27.184】补真机默认 scripts/lua 目录与源码里提取到的 package.path 追加目录。
+    -- 【r27.188】补递归子目录搜索：公共库常放在 scripts/模块/ 之类的层级，只查固定根
+    -- 会漏掉 → 表现为 require 列表里这些模块"未找到"。对齐沙箱 loader 的递归 findFile。
+    local rel = mod:gsub("%.lua$", ""):gsub("%.", "/") .. ".lua"
+    local flat = mod:gsub("%.lua$", "") .. ".lua"   -- 点号不转目录：模块.gesture_module.lua
+    -- 【r27.189】末段文件名候选：pcall(require,"模块.更新工具栏") 这类中文点号模块，
+    -- 真机文件常就叫 "更新工具栏.lua" 直接放在搜索根/子目录，"模块."只是 require 命名空间。
+    -- 只按 rel(模块/更新工具栏.lua) 与 flat(模块.更新工具栏.lua) 都会漏 → 只找到一个。
+    local tail = mod:gsub("%.lua$", ""):match("([^./]+)$") or mod
+    local tailLua = tail .. ".lua"
+    local cands = { rel, flat, tailLua }
+    local dirs = {}
+    pcall(function() local d = Config.getKeyboardDir(); if d then dirs[#dirs + 1] = d end end)
+    if themeDir then dirs[#dirs + 1] = themeDir .. "/keyboards"; dirs[#dirs + 1] = themeDir end
+    -- 真机默认 package.path 搜索根（与工作室沙箱 sandboxPackage.path 一致）
+    dirs[#dirs + 1] = "/storage/emulated/0/Documents/rime/scripts"
+    dirs[#dirs + 1] = "/storage/emulated/0/Documents/rime/lua"
+    if extraDirs then for _, d in ipairs(extraDirs) do dirs[#dirs + 1] = d end end
+    -- ① 固定根直接命中（快路径）
+    for _, d in ipairs(dirs) do
+        for _, c in ipairs(cands) do
+            local p = d .. "/" .. c
+            if fileExists(p) then return p end
+        end
+    end
+    -- ② 递归子目录（每个模块独立预算，避免多模块累积过早耗尽）
+    local budget = { n = 200 }
+    for _, d in ipairs(dirs) do
+        for _, c in ipairs(cands) do
+            budget.n = 200
+            local r = __tsFindLuaRec(c, 0, d, budget)
+            if r then return r end
+        end
+    end
+    return nil
+end
+
+function __tsKbdMeta(fname)
+    local out = { name = nil, locked = false, reqs = {} }
+    pcall(function()
+        local dir = Config.getKeyboardDir()
+        local src = readFile(dir .. "/" .. tostring(fname))
+        if not src then return end
+        __tsScanLuaMeta(stripLuaComments(src), out)
+        -- 递归解析 require 链（限深 6 + 去重，防环/防卡）
+        local seen = { [tostring(fname)] = true }
+        local queue = out.reqs; out.reqs = {}
+        local depth = 0
+        while #queue > 0 and depth < 6 do
+            depth = depth + 1
+            local batch, nextq = queue, {}
+            for _, mod in ipairs(batch) do
+                local mp = __tsResolveModuleFile(mod)
+                if mp and not seen[mp] then
+                    seen[mp] = true
+                    local msrc = readFile(mp)
+                    if msrc then
+                        local sub = { name = nil, locked = false, reqs = {} }
+                        __tsScanLuaMeta(stripLuaComments(msrc), sub)
+                        if sub.locked then out.locked = true end
+                        if not out.name and sub.name then out.name = sub.name end
+                        for _, r in ipairs(sub.reqs) do nextq[#nextq + 1] = r end
+                    end
+                end
+            end
+            queue = nextq
+        end
+    end)
+    return out.name, out.locked
+end
+
+function __tsGetCollator()
+    if __tsCollatorInstance ~= nil then return __tsCollatorInstance end
+    __tsCollatorInstance = false
+    pcall(function()
+        local C = luajava.bindClass("java.text.Collator")
+        local L = luajava.bindClass("java.util.Locale")
+        local loc = L.getDefault()
+        __tsCollatorInstance = C.getInstance(loc)
+    end)
+    return __tsCollatorInstance
+end
+
+function __tsCmp(a, b)
+    local c = __tsGetCollator()
+    if c then
+        local ok, r = pcall(function() return c:compare(a, b) end)
+        if ok and type(r) == "number" then return r < 0 end
+        local ok2, r2 = pcall(function() return c.compare(c, a, b) end)
+        if ok2 and type(r2) == "number" then return r2 < 0 end
+    end
+    return tostring(a) < tostring(b)
+end
+
+function __tsKeyboardItems()
+    local raw = {}
+    pcall(function() raw = javaStrArray(Config.getKeyboards()) end)
+    local items = {}
+    for _, fname in ipairs(raw) do
+        local id = tostring(fname):gsub("%.lua", "")
+        local name, locked = __tsKbdMeta(tostring(fname))
+        if locked then
+            if name and name ~= "" then
+                items[#items + 1] = { id = id, label = name .. " (" .. tostring(id) .. ")" }
+            else
+                items[#items + 1] = { id = id, label = tostring(id) }
+            end
+        end
+    end
+    table.sort(items, function(x, y) return __tsCmp(x.label, y.label) end)
+    table.insert(items, 1, { id = "", label = "自动匹配" })
+    return items
+end
+
+-- 【r27.177】当前主题目录下的全部键盘（含未锁定/无 name），供切换对话框"显示全部"模式。
+-- 与 __tsKeyboardItems 的差别：不过滤 lock，文件名后缀 .lua 的一律列出；
+-- 未锁定的加 [未锁定] 标记便于识别。数据源仍取真机当前主题键盘目录，
+-- 保证列出的 id 能被 Config.setKeyboard 正常切换。
+function __tsAllKeyboardItems()
+    local files = {}
+    pcall(function()
+        local d = Config.getKeyboardDir()
+        if d then files = listDir(d) end
+    end)
+    if #files == 0 then pcall(function() files = javaStrArray(Config.getKeyboards()) end) end
+    local items = {}
+    for _, fname in ipairs(files) do
+        local fn = tostring(fname)
+        if fn:sub(-4):lower() == ".lua" then
+            local id = fn:gsub("%.lua$", "")
+            local name, locked = __tsKbdMeta(fn)
+            local label = (name and name ~= "") and (name .. " (" .. id .. ")") or id
+            if not locked then label = label .. " [未锁定]" end
+            items[#items + 1] = { id = id, label = label }
+        end
+    end
+    table.sort(items, function(x, y) return __tsCmp(x.label, y.label) end)
+    return items
+end
+
+function __tsDoSwitchKeyboard(showAll)
+    -- 【r27.178】默认保持原行为：只列真机可用键盘（lock=true）；
+    -- 顶部选项可切到"显示全部键盘（当前主题目录，含未锁定）"。
+    if showAll == nil then showAll = false end
+    showAll = showAll and true or false
+    local items = showAll and __tsAllKeyboardItems() or __tsKeyboardItems()
+    -- 顶部插入模式切换项：点击后用新模式重开对话框（listDialog 不支持外部刷新列表）。
+    -- __always=true：筛选时始终保留，避免筛选后无法切回。
+    table.insert(items, 1, {
+        id = "__TOGGLE_MODE__",
+        label = showAll and "▶ 只看真机可用键盘（lock）" or "▶ 显示全部键盘（当前主题目录，含未锁定）",
+        __toggle = true,
+        __always = true,
+    })
+    local cur = nil
+    pcall(function() cur = Config.getKeyboard() end)
+    local title = (showAll and "全部键盘" or "切换键盘") .. "（当前：" .. tostring(cur) .. "）"
+    listDialog(title, items, function(item)
+        if not item then return end
+        if item.__toggle then
+            nextTick(function() __tsDoSwitchKeyboard(not showAll) end)
+            return
+        end
+        local id = item.id
+        nextTick(function()
+            __tsApplyOnMain(function()
+                Config.setKeyboard(id)
+                local Svc = luajava.bindClass("com.osfans.trime.TrimeService")
+                local svc = Svc.getInstance()
+                if svc then svc.setKeyboard(id) end
+            end, function()
+                _G.__tsSwitchingKbd = true      -- 让 loadTheme 不沿用旧键盘，改用真机新键盘判定
+                local okLoad, errLoad = pcall(loadTheme, currentTheme)
+                _G.__tsSwitchingKbd = false
+                if not okLoad then logErr("切键盘重载失败", tostring(errLoad)) end
+                if _G.__refreshStatus then pcall(_G.__refreshStatus) end
+                toast("已切换键盘：" .. (id == "" and "自动匹配" or tostring(id)))
+                -- 【r27.171】真机键盘视图重建+measure 需时间。若用户长时间没弹过真机键盘，
+                -- getKeyboardView() 可能仍是旧键盘（未 measure）→ 早先两次重绘会拿旧View画错乱骨架。
+                -- 改为轮询：每次先校验真机View是否跟上目标，取数成功才停，最多 10 次（约 5s）。
+                _G.__tsRedrawTries = 0
+                local function tryRedraw()
+                    _G.__tsRedrawTries = (_G.__tsRedrawTries or 0) + 1
+                    local okDraw = false
+                    pcall(function()
+                        if __isViewModeKeyboard() then
+                            okDraw = (__renderViewSkeleton() == true)
+                        else
+                            renderPreview(); okDraw = true
+                        end
+                    end)
+                    if not okDraw and _G.__tsRedrawTries < 10 then
+                        uiHandler.postDelayed(tryRedraw, 500)
+                    end
+                end
+                uiHandler.postDelayed(tryRedraw, 700)
+            end)
+        end)
+    end, { label = function(it) return it.label end,
+           filterHint = "输入名称/id 筛选（共 " .. #items .. " 项）" })
+end
+
 -- ========== 界面骨架 ==========
 activity.setTitle("主题工作室 · 主题编辑")
 local root = LinearLayout(activity)
@@ -7863,6 +10457,25 @@ btnMainData.setTextColor(0xFF79C0FF)
 btnStyle.onClick = function() styleEditorDialog() end
 btnSettings.onClick = function() kbdSettingsDialog() end
 
+-- 切换按钮（r27.162）：接通三个全局函数；按钮变量仍为全局，不占顶层local槽
+switchRow = LinearLayout(activity)
+switchRow.setOrientation(LinearLayout.HORIZONTAL)
+switchRow.setPadding(dp(4), dp(2), dp(4), 0)
+root.addView(switchRow)
+btnSwTheme = mkBtn(switchRow)
+btnSwStyle = mkBtn(switchRow)
+btnSwKbd = mkBtn(switchRow)
+-- 【r27.200】源码整段编辑移到主视图：切换键盘旁的"代码编辑"按钮（全局变量，不占顶层local）
+btnSwCode = mkBtn(switchRow)
+btnSwTheme.setText("切换主题"); btnSwTheme.setTextColor(0xFFFF7B72)
+btnSwStyle.setText("切换配色"); btnSwStyle.setTextColor(0xFFD2A8FF)
+btnSwKbd.setText("切换键盘");  btnSwKbd.setTextColor(0xFF79C0FF)
+btnSwCode.setText("代码编辑"); btnSwCode.setTextColor(0xFF3FB950)
+btnSwTheme.onClick = function() nextTick(__tsDoSwitchTheme) end
+btnSwStyle.onClick = function() nextTick(__tsDoSwitchStyle) end
+btnSwKbd.onClick = function() nextTick(__tsDoSwitchKeyboard) end
+btnSwCode.onClick = function() nextTick(function() pcall(function() kbdSourceEditDialog() end) end) end
+
 -- 保存 / 放弃行：与上面三个共五个按钮，全部集中在最上方
 local bottom = LinearLayout(activity)
 bottom.setOrientation(LinearLayout.HORIZONTAL)
@@ -7882,8 +10495,23 @@ statusTv.setTextSize(11)
 statusTv.setTextColor(0xFF8B949E)
 statusTv.setPadding(dp(8), dp(2), dp(8), dp(2))
 local function refreshStatus()
-    statusTv.setText(stTheme .. "   ·   " .. stVariant .. "   ·   " .. stKbd)
+    -- 状态文字取自真机当前偏好（切换主题/配色/键盘后能反映最新值）
+    local t, v, k = stTheme, stVariant, stKbd
+    pcall(function()
+        local cur = tostring(Config.getTheme() or "")
+        if cur ~= "" then t = "主题：" .. cur end
+    end)
+    pcall(function()
+        local cur = tostring(Config.getStyle() or "")
+        if cur ~= "" then v = "配色：" .. cur end
+    end)
+    pcall(function()
+        local cur = tostring(Config.getKeyboard(".default") or "")
+        if cur ~= "" and cur ~= ".default" then k = "键盘：" .. tostring(cur):gsub("%.lua$", "") end
+    end)
+    statusTv.setText(t .. "   ·   " .. v .. "   ·   " .. k)
 end
+_G.__refreshStatus = refreshStatus
 refreshStatus()
 root.addView(statusTv)
 
@@ -9219,6 +11847,13 @@ end
 
 function loadKeyboard(kbdFile, bridgeKbd, opts)
     if not themeDir then return end
+    -- 【r27.167】换键盘：作废 flex_box 解析缓存与视图选中态，避免沿用旧键盘路径映射
+    __flexNodes, __flexKeyList = nil, nil
+    __absKeyList = nil  -- r27.171：abs keys 路径缓存同样作废
+    _G.__viewTargetKind = nil
+    _G.__viewModeLogged = false
+    _G.__viewSelIdx = nil
+    _G.__viewSkel = nil
     opts = type(opts) == "table" and opts or {}
     -- 【永不执行键盘脚本】无论启动、手动点选还是降级重试，键盘布局一律只做
     -- 纯文本静态解析（parseKeyboardStatic 抠 rows 字面量）。任何主题 Lua 代码——
@@ -9401,6 +12036,8 @@ function loadVariant(variant, bridgeStyle)
 end
 
 function loadTheme(name)
+    kbdFullOverride = nil    -- 【r27.180】重载/放弃修改：整段源码覆盖标记一并作废
+    fullFileEdits = {}       -- 【r27.182】require 文件整段覆盖一并作废
     local oldTheme, oldKbd = currentTheme, currentKbdFile  -- 重载同一主题（如"放弃修改"）时用于保持原键盘
     clearOwnStyles()         -- 换主题：专属样式一并作废（loadVariant 也会清，这里保底）
     resetFontCaches()        -- 主题目录换了，字体索引/Typeface/图标兜底全部作废
@@ -9483,7 +12120,9 @@ function loadTheme(name)
     local kbds = listKeyboards(name)
     -- 同主题重载：沿用用户当下正在看的键盘文件（"放弃修改"不该把键盘换掉）
     local prevKbd = nil
-    if oldTheme == name and type(oldKbd) == "string" and oldKbd ~= ""
+    -- 【r27.165】切键盘触发的同主题重载：禁用 prevKbd 保持，让 currentKbdFile 更新到新键盘，
+    -- 否则视图模式开关的回退判断(读 currentKbdFile)会停在旧键盘 → 九宫格错乱。
+    if not _G.__tsSwitchingKbd and oldTheme == name and type(oldKbd) == "string" and oldKbd ~= ""
         and fileExists(themeDir .. "/keyboards/" .. oldKbd) then
         prevKbd = oldKbd
     end

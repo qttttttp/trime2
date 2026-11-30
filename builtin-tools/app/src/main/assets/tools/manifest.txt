@@ -4,3 +4,5 @@
 # 资源目录用 ASCII，避免非 ASCII 路径在打包/解包链路上出问题。
 yijian-update|一键更新
 theme-studio|主题工作室
+sync|同步
+logcat|查日志
