@@ -34,12 +34,12 @@ new file mode 100644
 index 0000000..ea6e276
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/RecentToolsBar.java
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,142 @@
 +/*
 + * r27.69：设置页「切换输入法」状态卡片下方的工具快捷栏（独立文件，不触碰上游代码）。
-+ * 3 列 × 2 行共 6 个按钮，样式与设置页其它卡片一致（HomeCardView）。
++ * 3 列 × 2 行共 6 个按钮，纯文字无图标；每个按钮高度固定为两行文字。
 + * 标题「常用工具」右侧带三点(⋮)入口，点击打开工具管理页(ToolActivity)。
-+ * 六个按钮图标统一用工具箱(ic_iconpark_toolkit_24)，三点入口仍用 home_more。
++ * 六个按钮为纯文字(无图标)，三点入口改横向三点(ic_baseline_more_horiz_24)。
 + * 取值：init.lua 里 show=true 的固定显示；有最近使用时 show 最多 5 个、留 1 位给最近使用；
 + * 都没有则按目录顺序补足；一个工具都没有时整栏隐藏。
 + * 只做纯文本读取与脚本启动，绝不执行工具里的 Lua 代码。
@@ -109,7 +109,7 @@ index 0000000..ea6e276
 +        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
 +
 +        // 三点按钮：点击打开工具管理页（与主页右上角「工具管理」同一入口）
-+        android.widget.ImageView more = HomeCardView.icon(mContext, R.drawable.home_more, a.muted);
++        android.widget.ImageView more = HomeCardView.icon(mContext, R.drawable.ic_baseline_more_horiz_24, a.muted);
 +        more.setContentDescription("工具管理");
 +        more.setPadding(a.dp(8), a.dp(6), 0, a.dp(6));
 +        a.clickable(more, a.surface, 12, 0, v -> openToolManager());
@@ -120,21 +120,24 @@ index 0000000..ea6e276
 +        tp.bottomMargin = a.dp(10);
 +        addView(titleRow, tp);
 +
-+        // 三列两行：每三个按钮一行，各占 1 份宽度
++        // 三列两行：每三个按钮一行；按钮高度固定为两行文字(72dp)，长名换行成两行、短名垂直居中
 +        for (int i = 0; i < tools.size(); i += 3) {
 +            LinearLayout row = new LinearLayout(mContext);
 +            row.setOrientation(LinearLayout.HORIZONTAL);
-+            row.setGravity(Gravity.TOP);
++            row.setGravity(Gravity.CENTER_VERTICAL);
 +            row.setBaselineAligned(false);
 +            for (int j = 0; j < 3 && i + j < tools.size(); j++) {
 +                final String name = tools.get(i + j);
 +                String label = ToolHistory.displayName(mToolsDir, name);
-+                HomeCardView card = new HomeCardView(mContext, a,
-+                        R.drawable.ic_iconpark_toolkit_24, a.accent, label, false, null,
-+                        v -> openTool(name));
-+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
++                TextView btn = a.text(label, 14, a.ink, true);
++                btn.setGravity(Gravity.CENTER);
++                btn.setMaxLines(2);   // 固定两行文字高度：长名换行、最多两行
++                btn.setEllipsize(android.text.TextUtils.TruncateAt.END);
++                btn.setPadding(a.dp(6), a.dp(6), a.dp(6), a.dp(6));
++                a.clickable(btn, a.surface, 16, a.outline, v -> openTool(name));
++                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, a.dp(72), 1);
 +                if (j > 0) lp.setMarginStart(a.dp(8));
-+                row.addView(card, lp);
++                row.addView(btn, lp);
 +            }
 +            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
 +            rp.bottomMargin = a.dp(8);

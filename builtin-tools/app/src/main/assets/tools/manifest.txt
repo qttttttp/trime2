@@ -3,6 +3,6 @@
 # 所以新增工具只需放一个目录；本文件只负责把目录名换成中文显示名。
 # 资源目录用 ASCII，避免非 ASCII 路径在打包/解包链路上出问题。
 yijian-update|一键更新
-theme-studio|主题工作室
-sync|同步
-logcat|查日志
+theme-studio|主题编辑
+sync|同步数据
+logcat|日志搜索

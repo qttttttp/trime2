@@ -1,4 +1,4 @@
-appname="WebDAV同步"
+appname="同步数据"
 debugmode = true
 show=true
 -- Lua 语法开关（与一键更新/主题工作室一致）

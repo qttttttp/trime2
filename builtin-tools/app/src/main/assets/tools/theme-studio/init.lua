@@ -1,4 +1,4 @@
-appname="主题工作室"
+appname="主题编辑"
 show=true
 appver="2.0"
 appcode="2"
