@@ -1,113 +1,64 @@
-diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
-index 9d3bc16..fb18c6c 100644
---- a/app/src/main/java/com/osfans/trime/Speech.java
-+++ b/app/src/main/java/com/osfans/trime/Speech.java
-@@ -163,7 +163,7 @@ class Speech implements RecognitionListener, RecognizerListener {
-             String id = cfg.substring("local:".length());
-             if (LocalAsrEngine.available() && LocalModelManager.find(id) != null) {
-                 mLocalModelId = id;
--                mAudioRecorderHelper = new AudioRecorderHelper();
-+                mAudioRecorderHelper = createRecorder();
-                 // 本地优先：初始化时即确保模型就绪——先查本地目录导入，没有才在线下载。
-                 // 已就绪时 ensure 立即回调、不做任何 IO，可安全重复调用。
-                 LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
-@@ -177,7 +177,7 @@ class Speech implements RecognitionListener, RecognizerListener {
-             }
-         } else if (mAsrClient != null) {
-             // ai1/ai2 都走 AI 录音识别路径,只是用的 client(配置)不同。
--            mAudioRecorderHelper = new AudioRecorderHelper();
-+            mAudioRecorderHelper = createRecorder();
-         } else if (cfg.equals("vivo")) {
-             vSpeech = new VivoRecognizer(context, this);
-         } else {
-@@ -196,6 +196,32 @@ class Speech implements RecognitionListener, RecognizerListener {
-         state = STATE_CANCEL;
-     }
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+--- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-01 19:10:02.614906123 +0800
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-01 19:13:48.943928182 +0800
+@@ -17,6 +17,10 @@
+ import android.provider.Settings;
+ import android.speech.RecognitionService;
+ import android.text.TextUtils;
++import android.util.TypedValue;
++import android.view.View;
++import android.widget.LinearLayout;
++import android.widget.TextView;
+ import android.widget.Toast;
  
-+    /**
-+     * 创建录音器，并接线"静音自动结束"：
-+     * 说完后静音 voice_silence_timeout_ms（默认 1500ms，0=关闭）就自动调用 stop()，
-+     * 用户不必一直按住语音键。
-+     */
-+    private AudioRecorderHelper createRecorder() {
-+        AudioRecorderHelper helper = new AudioRecorderHelper(silenceTimeoutMs());
-+        helper.setOnSilenceStop(() -> {
-+            if (state == STATE_BEGIN) {
-+                Log.i(TAG, "静音自动结束录音");
-+                stop();
-+            }
-+        });
-+        return helper;
-+    }
-+
-+    /** 静音判停时长（毫秒），0 表示不判停 */
-+    private int silenceTimeoutMs() {
-+        try {
-+            int v = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
-+            return v >= 0 && v <= 10000 ? v : 1500;
-+        } catch (Throwable t) {
-+            return 1500;
-+        }
-+    }
-+
-     private void releaseEngine() {
-         mLocalModelId = null;
-         if (mAudioRecorderHelper != null) {
-diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
-index a95df6e..d7e2c89 100644
---- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
-+++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
-@@ -43,6 +43,10 @@ public class VoiceInputDialog {
-         ArrayList<String> labels = new ArrayList<>();
-         ArrayList<String> values = new ArrayList<>();
- 
-+        // 第一项是静音判停设置（不是引擎）：点它弹二级选择，不切换引擎
-+        labels.add(silenceLabel(context));
-+        values.add("setting:silence");
-+
-         String defLabel = "系统默认";
-         String defTitle = labelOfComponent(context, resolveDefaultComponent(context));
-         if (!TextUtils.isEmpty(defTitle)) {
-@@ -97,7 +101,7 @@ public class VoiceInputDialog {
-             values.add(e[0] + "/" + e[1] + "/" + e[2]);
-         }
- 
--        String name = Function.getPref(context).getString("recognition_service", "vivo");
-+        final String name = Function.getPref(context).getString("recognition_service", "vivo");
-         int idx = values.indexOf(name);
-         if (idx < 0 && !TextUtils.isEmpty(name)) {
-             // 旧版本存下的值(比如显示名或已卸载的引擎):原样列出,避免选中项错位
-@@ -105,8 +109,9 @@ public class VoiceInputDialog {
-             values.add(name);
-             idx = values.size() - 1;
-         }
--        if (idx < 0) idx = 0;
-+        if (idx < 0) idx = 1;   // 第 0 项是静音设置，默认落到"系统默认"
- 
-+        final int[] selected = {idx};
+ import com.androlua.LuaApplication;
+@@ -110,8 +114,30 @@
          final String[] mValues = values.toArray(new String[0]);
          final String[] mEngines = labels.toArray(new String[0]);
  
-@@ -116,6 +121,15 @@ public class VoiceInputDialog {
+-        mDig = new AlertDialog.Builder(context)
+-                .setTitle("语音识别引擎")
++        // 标题区：主标题 + 一行「静音自动结束」设置。
++        // 该参数对本地引擎和 AI 引擎（ai1/ai2）都生效（两者都走整段录音识别），
++        // vivo/系统引擎由系统自己判停，所以不放进引擎列表，免得被当成一个引擎。
++        final LinearLayout header = new LinearLayout(context);
++        header.setOrientation(LinearLayout.VERTICAL);
++        int padH = dp(context, 24);
++        header.setPadding(padH, dp(context, 20), padH, dp(context, 6));
++
++        TextView titleView = new TextView(context);
++        titleView.setText("语音识别引擎");
++        titleView.setTextSize(20);
++        titleView.setTextColor(themeColor(context, android.R.attr.textColorPrimary, 0xFF212121));
++        header.addView(titleView);
++
++        final TextView silenceView = new TextView(context);
++        silenceView.setText(silenceLabel(context));
++        silenceView.setTextSize(13);
++        silenceView.setTextColor(themeColor(context, android.R.attr.colorAccent, 0xFF1565C0));
++        silenceView.setPadding(0, dp(context, 6), 0, 0);
++        silenceView.setClickable(true);
++        header.addView(silenceView);
++
++        final AlertDialog dig = new AlertDialog.Builder(context)
++                .setCustomTitle(header)
+                 .setSingleChoiceItems(mEngines, idx, new DialogInterface.OnClickListener() {
                      @Override
                      public void onClick(DialogInterface dialog, int which) {
-                         String chosen = mValues[which];
-+                        if ("setting:silence".equals(chosen)) {
-+                            // 恢复原引擎的选中态，避免"设置"被当成已选引擎
-+                            if (dialog instanceof AlertDialog) {
-+                                ((AlertDialog) dialog).getListView().setItemChecked(selected[0], true);
-+                            }
-+                            showSilencePicker(context, dialog);
-+                            return;
-+                        }
-+                        selected[0] = which;
-                         // 选中本地引擎 → ensure：优先从本机目录查找并导入，找不到才在线下载。
-                         if (chosen.startsWith("local:") && !"local:__unavailable__".equals(chosen)) {
-                             final String id = chosen.substring("local:".length());
-@@ -144,6 +158,47 @@ public class VoiceInputDialog {
+@@ -142,6 +168,78 @@
+                 })
+                 .setNegativeButton(android.R.string.cancel, null)
                  .create();
-     }
- 
++
++        mDig = dig;
++        silenceView.setOnClickListener(new View.OnClickListener() {
++            @Override
++            public void onClick(View v) {
++                showSilencePicker(context, silenceView);
++            }
++        });
++    }
++
 +    /** 静音自动结束的当前设置文案 */
 +    private static String silenceLabel(Context context) {
 +        int ms = 1500;
@@ -116,11 +67,34 @@ index a95df6e..d7e2c89 100644
 +        } catch (Throwable ignored) {
 +        }
 +        String v = ms <= 0 ? "关闭" : String.format(java.util.Locale.US, "%.1f 秒", ms / 1000f);
-+        return "静音自动结束：" + v + "（点击修改）";
++        return "静音自动结束：" + v + "（本地 / AI 引擎有效，点击修改）";
 +    }
 +
-+    /** 二级弹窗：选择静音判停时长 */
-+    private static void showSilencePicker(final Context context, final DialogInterface parent) {
++    /** dp → px */
++    private static int dp(Context context, int v) {
++        return Math.round(v * context.getResources().getDisplayMetrics().density);
++    }
++
++    /** 取主题里的颜色属性，取不到时用兜底色 */
++    private static int themeColor(Context context, int attr, int fallback) {
++        try {
++            TypedValue tv = new TypedValue();
++            if (context.getTheme().resolveAttribute(attr, tv, true)) {
++                if (tv.type >= TypedValue.TYPE_FIRST_COLOR_INT
++                        && tv.type <= TypedValue.TYPE_LAST_COLOR_INT) {
++                    return tv.data;
++                }
++                if (tv.resourceId != 0) {
++                    return context.getResources().getColor(tv.resourceId);
++                }
++            }
++        } catch (Throwable ignored) {
++        }
++        return fallback;
++    }
++
++    /** 二级弹窗：选择静音判停时长；选完只刷新标题行，不关掉引擎列表 */
++    private static void showSilencePicker(final Context context, final TextView labelView) {
 +        final int[] values = {0, 1000, 1500, 2000, 3000};
 +        final String[] names = {"关闭（松手后才识别）", "1.0 秒", "1.5 秒（推荐）", "2.0 秒", "3.0 秒"};
 +        int cur = 1500;
@@ -133,7 +107,7 @@ index a95df6e..d7e2c89 100644
 +            if (values[i] == cur) checked = i;
 +        }
 +        new AlertDialog.Builder(context)
-+                .setTitle("静音多久自动结束录音")
++                .setTitle("静音多久自动结束录音（本地 / AI 引擎）")
 +                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
 +                    @Override
 +                    public void onClick(DialogInterface d, int which) {
@@ -141,22 +115,19 @@ index a95df6e..d7e2c89 100644
 +                                .putInt("voice_silence_timeout_ms", values[which]).apply();
 +                        Toast.makeText(context, "已设为" + names[which] + "，下次录音生效",
 +                                Toast.LENGTH_SHORT).show();
++                        labelView.setText(silenceLabel(context));
 +                        d.dismiss();
-+                        parent.dismiss();
 +                    }
 +                })
 +                .setNegativeButton(android.R.string.cancel, null)
 +                .show();
-+    }
-+
+     }
+ 
      /** 选项括号里的模式说明:专用转写 / 多模态,跟随 client 实际判定的模式 */
-     private static String modeLabel(AiClient client) {
-         return client.isTranscribeMode() ? "转写" : "多模态";
-diff --git a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
-index 3472948..1ded39d 100644
---- a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
-+++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
-@@ -38,6 +38,7 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
+--- a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java	2026-12-01 19:10:02.614906123 +0800
++++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java	2026-12-01 19:10:07.451885223 +0800
+@@ -38,6 +38,7 @@
  import com.osfans.trime.AiClient;
  
  import java.io.File;
@@ -164,7 +135,7 @@ index 3472948..1ded39d 100644
  
  public final class LocalAsrEngine {
      private static final String TAG = "LocalAsr";
-@@ -88,7 +89,14 @@ public final class LocalAsrEngine {
+@@ -88,7 +89,14 @@
              throw new IllegalStateException("模型未下载或未就绪: " + spec.label);
  
          float[] samples = wavToFloat(wav);
@@ -180,11 +151,9 @@ index 3472948..1ded39d 100644
  
          if (spec.streaming) return recognizeOnline(ctx, modelId, samples);
          return recognizeOffline(ctx, modelId, samples);
-diff --git a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
-new file mode 100644
-index 0000000..135f619
---- /dev/null
-+++ b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+--- a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java	1970-01-01 08:00:00.000000000 +0800
++++ b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java	2026-12-01 19:10:07.451885223 +0800
 @@ -0,0 +1,152 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
@@ -338,11 +307,64 @@ index 0000000..135f619
 +        return Math.sqrt(sum / length);
 +    }
 +}
-diff --git a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
-index 1424c5b..15065e5 100644
---- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
-+++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
-@@ -5,11 +5,14 @@ import android.content.pm.PackageManager;
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
+--- a/app/src/main/java/com/osfans/trime/Speech.java	2026-12-01 19:10:02.614906123 +0800
++++ b/app/src/main/java/com/osfans/trime/Speech.java	2026-12-01 19:10:07.450885227 +0800
+@@ -163,7 +163,7 @@
+             String id = cfg.substring("local:".length());
+             if (LocalAsrEngine.available() && LocalModelManager.find(id) != null) {
+                 mLocalModelId = id;
+-                mAudioRecorderHelper = new AudioRecorderHelper();
++                mAudioRecorderHelper = createRecorder();
+                 // 本地优先：初始化时即确保模型就绪——先查本地目录导入，没有才在线下载。
+                 // 已就绪时 ensure 立即回调、不做任何 IO，可安全重复调用。
+                 LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
+@@ -177,7 +177,7 @@
+             }
+         } else if (mAsrClient != null) {
+             // ai1/ai2 都走 AI 录音识别路径,只是用的 client(配置)不同。
+-            mAudioRecorderHelper = new AudioRecorderHelper();
++            mAudioRecorderHelper = createRecorder();
+         } else if (cfg.equals("vivo")) {
+             vSpeech = new VivoRecognizer(context, this);
+         } else {
+@@ -196,6 +196,32 @@
+         state = STATE_CANCEL;
+     }
+ 
++    /**
++     * 创建录音器，并接线"静音自动结束"：
++     * 说完后静音 voice_silence_timeout_ms（默认 1500ms，0=关闭）就自动调用 stop()，
++     * 用户不必一直按住语音键。
++     */
++    private AudioRecorderHelper createRecorder() {
++        AudioRecorderHelper helper = new AudioRecorderHelper(silenceTimeoutMs());
++        helper.setOnSilenceStop(() -> {
++            if (state == STATE_BEGIN) {
++                Log.i(TAG, "静音自动结束录音");
++                stop();
++            }
++        });
++        return helper;
++    }
++
++    /** 静音判停时长（毫秒），0 表示不判停 */
++    private int silenceTimeoutMs() {
++        try {
++            int v = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
++            return v >= 0 && v <= 10000 ? v : 1500;
++        } catch (Throwable t) {
++            return 1500;
++        }
++    }
++
+     private void releaseEngine() {
+         mLocalModelId = null;
+         if (mAudioRecorderHelper != null) {
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+--- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java	2026-12-01 19:10:02.614906123 +0800
++++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java	2026-12-01 19:10:07.451885223 +0800
+@@ -5,11 +5,14 @@
  import android.media.AudioFormat;
  import android.media.AudioRecord;
  import android.media.MediaRecorder;
@@ -357,7 +379,7 @@ index 1424c5b..15065e5 100644
  
  import java.io.ByteArrayOutputStream;
  import java.io.IOException;
-@@ -22,6 +25,8 @@ public class AudioRecorderHelper {
+@@ -22,6 +25,8 @@
  
      private AudioRecord audioRecord;
      private boolean isRecording;
@@ -366,7 +388,7 @@ index 1424c5b..15065e5 100644
  
      private final int sampleRate = 16000;
      private final int channelConfig = AudioFormat.CHANNEL_IN_MONO;
-@@ -31,7 +36,17 @@ public class AudioRecorderHelper {
+@@ -31,7 +36,17 @@
      private ByteArrayOutputStream outputStream;
      private Thread recordThread;
  
@@ -384,7 +406,7 @@ index 1424c5b..15065e5 100644
          // 获取最小缓冲区大小
          int minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat);
          if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
-@@ -58,6 +73,11 @@ public class AudioRecorderHelper {
+@@ -58,6 +73,11 @@
          }
      }
  
@@ -396,7 +418,7 @@ index 1424c5b..15065e5 100644
      /**
       * 开始录音
       */
-@@ -76,6 +96,7 @@ public class AudioRecorderHelper {
+@@ -76,6 +96,7 @@
          try {
              audioRecord.startRecording();
              isRecording = true;
@@ -404,7 +426,7 @@ index 1424c5b..15065e5 100644
          } catch (Exception e) {
              e.printStackTrace();
              isRecording = false;
-@@ -85,6 +106,8 @@ public class AudioRecorderHelper {
+@@ -85,6 +106,8 @@
          recordThread = new Thread(() -> {
              // 使用 short 数组读取 16bit 音频，避免字节对齐问题引起的爆音
              short[] shortBuffer = new short[bufferSize / 2];
@@ -413,7 +435,7 @@ index 1424c5b..15065e5 100644
  
              while (isRecording) {
                  int readSize = audioRecord.read(shortBuffer, 0, shortBuffer.length);
-@@ -96,6 +119,15 @@ public class AudioRecorderHelper {
+@@ -96,6 +119,15 @@
                      } catch (Exception e) {
                          e.printStackTrace();
                      }
@@ -429,7 +451,7 @@ index 1424c5b..15065e5 100644
                  }
              }
          });
-@@ -108,9 +140,12 @@ public class AudioRecorderHelper {
+@@ -108,9 +140,12 @@
       * @return WAV格式音频数据
       */
      public byte[] stopRecord() {
@@ -443,7 +465,7 @@ index 1424c5b..15065e5 100644
  
          isRecording = false;
  
-@@ -153,6 +188,7 @@ public class AudioRecorderHelper {
+@@ -153,6 +188,7 @@
       */
      public void release() {
          isRecording = false;
