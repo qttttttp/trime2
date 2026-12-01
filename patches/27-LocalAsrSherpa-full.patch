@@ -2,10 +2,20 @@ diff --git a/app/build.gradle.kts b/app/build.gradle.kts
 index 21724c0..7c27a31 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
-@@ -21,3 +21,33 @@
+@@ -5,6 +5,8 @@
+ @file:Suppress("UnstableApiUsage")
+ 
+ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
++import java.net.URL
++import java.security.MessageDigest
+ import java.util.Properties
+ 
+ plugins {
+@@ -21,3 +21,32 @@
  }
  
 +// ===== 本地 ASR 运行时 AAR：构建期自动下载（推补丁即生效，不依赖 CI workflow） =====
++// 注意:顶层 java 会被 DSL 解析成 java{} 扩展,故用 import 短名;runCatching 规避 try 候选歧义。
 +run {
 +    val ver = "2.0.3"
 +    val aar = rootProject.file("app/libs/sherpa-onnx-$ver.aar")
@@ -13,23 +23,21 @@ index 21724c0..7c27a31 100644
 +    if (!aar.isFile || aar.length() < minSize) {
 +        val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$ver/sherpa-onnx-$ver.aar"
 +        println("[sherpa-onnx] downloading $url")
-+        try {
++        runCatching {
 +            aar.parentFile.mkdirs()
-+            val conn = java.net.URL(url).openConnection()
++            val conn = URL(url).openConnection()
 +            conn.connectTimeout = 30000
 +            conn.readTimeout = 300000
-+            conn.getInputStream().use { inp ->
-+                aar.outputStream().use { out -> inp.copyTo(out) }
-+            }
-+        } catch (t: Throwable) {
-+            println("[sherpa-onnx] download failed: ${t.message}")
++            aar.writeBytes(conn.getInputStream().readBytes())
++        }.onFailure {
++            println("[sherpa-onnx] download failed: ${it.message}")
 +        }
 +    }
 +    if (!aar.isFile || aar.length() < minSize) {
 +        throw GradleException("[sherpa-onnx] AAR 未就绪：检查网络，或手动放置 app/libs/sherpa-onnx-$ver.aar")
 +    }
-+    val hex = java.security.MessageDigest.getInstance("SHA-256")
-+        .digest(aar.readBytes()).joinToString("") { "%02x".format(it) }
++    val hex = MessageDigest.getInstance("SHA-256")
++        .digest(aar.readBytes()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 +    if (hex != "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50") {
 +        throw GradleException("[sherpa-onnx] AAR sha256 不匹配: $hex")
 +    }
