@@ -1,0 +1,285 @@
+diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
+index 2372546..9d3bc16 100644
+--- a/app/src/main/java/com/osfans/trime/Speech.java
++++ b/app/src/main/java/com/osfans/trime/Speech.java
+@@ -129,24 +129,12 @@ class Speech implements RecognitionListener, RecognizerListener {
+      *   "显示名/包名/类名"  系统里某个具体的 RecognitionService(小爱、讯飞、Google 等)
+      */
+     /**
+-     * 解析"生效"的识别引擎配置。优先级：
+-     *   1) 用户在列表里显式选的 local:<id>  → 最高优先，尊重用户；
+-     *   2) "本地优先"开关开启且本地有已下载模型 → 按清单顺序取第一个就绪模型（SenseVoice 优先）；
+-     *   3) 否则 → 用户原配置(vivo / 默认 / ai1 / ai2 / 系统服务)。
+-     * 只覆盖解析结果，不改写 recognition_service 偏好：关掉开关即可回到原选择。
+-     * 副作用：本地模型从无到有时返回值变化，start() 的 engineChanged 会自动重建引擎。
++     * 解析"生效"的识别引擎配置：完全由用户在列表里显式选择的 recognition_service 决定。
++     * 取消"本地优先"自动覆盖——想用本地引擎就在列表里选一个 本地·xxx，否则严格用所选引擎。
++     * 本地模型是否就绪仍由 initEngine/start 各自校验，不影响这里的选择。
+      */
+     private String resolveEngineCfg() {
+-        String raw = Function.getPref(context).getString("recognition_service", "vivo");
+-        if (raw != null && raw.startsWith("local:")) {
+-            return raw;   // 显式本地项（含 __unavailable__）交给 initEngine 校验并提示
+-        }
+-        if (Function.loadBoolean(context, "prefer_local_model", true)
+-                && LocalAsrEngine.available()) {
+-            String ready = LocalModelManager.firstReadyId(context);
+-            if (ready != null) return "local:" + ready;
+-        }
+-        return raw;
++        return Function.getPref(context).getString("recognition_service", "vivo");
+     }
+ 
+     private void initEngine() {
+@@ -404,7 +392,8 @@ class Speech implements RecognitionListener, RecognizerListener {
+         if (mLocalModelId != null && !LocalModelManager.isReady(context, mLocalModelId)) {
+             // 本地优先：未就绪时自动触发"本地导入优先→在线下载"，而不是让用户手动去找。
+             // 首次可能正在准备中，提示稍后重试；模型就绪后下次按键直接可用。
+-            String label = LocalModelManager.find(mLocalModelId).label;
++            com.osfans.trime.speech.LocalModelManager.ModelSpec sp = LocalModelManager.find(mLocalModelId);
++            String label = sp == null ? mLocalModelId : sp.label;
+             final String mid = mLocalModelId;
+             LocalModelManager.ensure(context, mid, new LocalModelManager.Callback() {
+                 @Override public void onSuccess(String m) { Log.i(TAG, "本地模型: " + m); }
+@@ -456,53 +445,69 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     public void stop() {
+-        Log.i(TAG, "stop");
+-        vibrate();
+-        if (mAudioRecorderHelper != null) {
+-            state = STATE_END;
+-            playSound(mSoundEnd);
+-            byte[] bs = mAudioRecorderHelper.stopRecord();
+-            AiClient.AiCallback cb = new AiClient.AiCallback() {
+-                @Override
+-                public void onSuccess(String result) {
+-                    Log.w(TAG, "onSuccess: " + result);
+-                    playSound(mSoundSuccess);
+-                    state = STATE_DONE;
+-                    if (TrimeService.getInstance() == null) return;
+-                    boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
+-                    boolean s2t = !Rime.getRimeOption("simplification");
+-                    // 回调在 OkHttp 线程,不能直接碰 Lua 和输入连接
+-                    deliverResult(result, s2t2, s2t);
+-                }
+-
+-                @Override
+-                public void onFailure(Exception e) {
+-                    Log.w(TAG, "onFailure: " + e.getMessage());
+-                    state = STATE_ERROR;
++        // 松手(onUp)在主线程调用：这里任何异常都不能穿透到输入事件分发，
++        // 否则整个输入法进程被打断，表现为"松开语音键就闪退"。
++        try {
++            Log.i(TAG, "stop");
++            vibrate();
++            if (mAudioRecorderHelper != null) {
++                state = STATE_END;
++                playSound(mSoundEnd);
++                byte[] bs = mAudioRecorderHelper.stopRecord();
++                // stopRecord() 在 pcmToWav 异常时会返回 null；未判空直接 bs.length
++                // 会在主线程抛 NPE，是"松手闪退"的最直接原因。
++                if (bs == null || bs.length == 0) {
++                    Log.w(TAG, "录音数据为空，跳过识别");
+                     playSound(mSoundError);
+-                    alert(e.getMessage() == null ? "语音识别失败" : e.getMessage());
++                    state = STATE_CANCEL;
++                    return;
++                }
++                final int wavLen = bs.length;
++                AiClient.AiCallback cb = new AiClient.AiCallback() {
++                    @Override
++                    public void onSuccess(String result) {
++                        Log.w(TAG, "onSuccess: " + result);
++                        playSound(mSoundSuccess);
++                        state = STATE_DONE;
++                        if (TrimeService.getInstance() == null) return;
++                        boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
++                        boolean s2t = !Rime.getRimeOption("simplification");
++                        // 回调在 OkHttp 线程,不能直接碰 Lua 和输入连接
++                        deliverResult(result, s2t2, s2t);
++                    }
++
++                    @Override
++                    public void onFailure(Exception e) {
++                        Log.w(TAG, "onFailure: " + (e == null ? "" : e.getMessage()));
++                        state = STATE_ERROR;
++                        playSound(mSoundError);
++                        alert(e == null || e.getMessage() == null ? "语音识别失败" : e.getMessage());
++                    }
++                };
++                // 本地引擎:不联网,直接把 WAV 交给 sherpa-onnx,复用同一套 cb/s2t/上屏链路。
++                if (mLocalModelId != null) {
++                    Log.i(TAG, "本地识别: " + mLocalModelId + ", " + wavLen + "B");
++                    LocalAsrEngine.recognize(context, mLocalModelId, bs, cb);
++                    return;
++                }
++                // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
++                // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
++                if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
++                    Log.i(TAG, "录音转写: " + wavLen + "B");
++                    mAsrClient.transcribeAudio(bs, cb);
++                } else if (mAsrClient != null) {
++                    mAsrClient.recognizeAudio(bs, cb);
+                 }
+-            };
+-            // 本地引擎:不联网,直接把 WAV 交给 sherpa-onnx,复用同一套 cb/s2t/上屏链路。
+-            if (mLocalModelId != null) {
+-                Log.i(TAG, "本地识别: " + mLocalModelId + ", " + bs.length + "B");
+-                LocalAsrEngine.recognize(context, mLocalModelId, bs, cb);
+                 return;
+             }
+-            // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
+-            // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
+-            if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
+-                Log.i(TAG, "录音转写: " + bs.length + "B");
+-                mAsrClient.transcribeAudio(bs, cb);
+-            } else if (mAsrClient != null) {
+-                mAsrClient.recognizeAudio(bs, cb);
+-            }
+-            return;
++            if (vSpeech != null)
++                vSpeech.stop();
++            if (speech != null)
++                speech.stopListening();
++        } catch (Throwable t) {
++            // 兜底：JNI/空指针/状态异常一律吞掉，只记日志，绝不打断输入法进程。
++            Log.w(TAG, "stop failed (ignored)", t);
+         }
+-        if (vSpeech != null)
+-            vSpeech.stop();
+-        if (speech != null)
+-            speech.stopListening();
+     }
+ 
+     public void destroy() {
+diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+index 97b3291..a95df6e 100644
+--- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+@@ -17,7 +17,6 @@ import android.content.pm.ServiceInfo;
+ import android.provider.Settings;
+ import android.speech.RecognitionService;
+ import android.text.TextUtils;
+-import android.widget.Button;
+ import android.widget.Toast;
+ 
+ import com.androlua.LuaApplication;
+@@ -98,11 +97,6 @@ public class VoiceInputDialog {
+             values.add(e[0] + "/" + e[1] + "/" + e[2]);
+         }
+ 
+-        // "本地优先"开关状态：开启时，只要本地有已下载模型就自动优先用它（SenseVoice 优先）。
+-        final boolean[] preferLocal = {
+-                Function.getPref(context).getBoolean("prefer_local_model", true)
+-        };
+-
+         String name = Function.getPref(context).getString("recognition_service", "vivo");
+         int idx = values.indexOf(name);
+         if (idx < 0 && !TextUtils.isEmpty(name)) {
+@@ -146,38 +140,8 @@ public class VoiceInputDialog {
+                         dialog.dismiss();
+                     }
+                 })
+-                .setNeutralButton(preferLabel(preferLocal[0]), null)
+                 .setNegativeButton(android.R.string.cancel, null)
+                 .create();
+-
+-        // 中性按钮当"本地优先"开关：点了不关闭弹窗，翻转偏好并即时重建引擎。
+-        mDig.setOnShowListener(new DialogInterface.OnShowListener() {
+-            @Override
+-            public void onShow(DialogInterface d) {
+-                final Button b = mDig.getButton(AlertDialog.BUTTON_NEUTRAL);
+-                b.setText(preferLabel(preferLocal[0]));
+-                b.setOnClickListener(new android.view.View.OnClickListener() {
+-                    @Override
+-                    public void onClick(android.view.View v) {
+-                        preferLocal[0] = !preferLocal[0];
+-                        Function.getPref(context).edit()
+-                                .putBoolean("prefer_local_model", preferLocal[0]).apply();
+-                        b.setText(preferLabel(preferLocal[0]));
+-                        Toast.makeText(context,
+-                                preferLocal[0] ? "已开启本地优先：有已下载模型时自动使用"
+-                                               : "已关闭本地优先：按所选引擎识别",
+-                                Toast.LENGTH_SHORT).show();
+-                        TrimeService svc = TrimeService.getInstance();
+-                        if (svc != null) svc.applySpeechEngineChange();
+-                    }
+-                });
+-            }
+-        });
+-    }
+-
+-    /** 本地优先开关按钮文字 */
+-    private static String preferLabel(boolean on) {
+-        return on ? "本地优先：开" : "本地优先：关";
+     }
+ 
+     /** 选项括号里的模式说明:专用转写 / 多模态,跟随 client 实际判定的模式 */
+diff --git a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+index f9bf560..867f4d4 100644
+--- a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
++++ b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+@@ -62,16 +62,15 @@ public final class LocalModelManager {
+         }
+     }
+ 
+-    /** 清单：优先 int8 量化版，体积/速度双赢 */
++    /**
++     * 清单：只保留 SenseVoice int8（实测可用、中英日韩粤、体积/速度平衡）。
++     * 其余模型（TeleSpeech / FireRed / X-ASR 流式）实测下载后无法正常就绪或识别，
++     * 已从列表移除，避免用户点了却下载失败/识别报错。加载分支保留在 LocalAsrEngine，
++     * 日后若模型可用，在这里加回对应 ModelSpec 即可。
++     */
+     private static final List<ModelSpec> SPECS = Collections.unmodifiableList(Arrays.asList(
+             new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤·推荐）",
+-                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false),
+-            new ModelSpec("paraformer", "TeleSpeech CTC int8（中文·非流式）",
+-                    "sherpa-onnx-telespeech-ctc-int8-zh-2024-06-04.zip", 10L << 20, false),
+-            new ModelSpec("zipformer", "FireRed ASR CTC（中英·非流式）",
+-                    "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.zip", 10L << 20, false),
+-            new ModelSpec("zipformer_stream", "X-ASR 流式（中英·边说边出字）",
+-                    "sherpa-onnx-streaming-x-asr-480ms-zh-en.zip", 40L << 20, true)
++                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false)
+     ));
+ 
+     public interface Callback {
+diff --git a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+index e27dcb2..1424c5b 100644
+--- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
++++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+@@ -130,7 +130,12 @@ public class AudioRecorderHelper {
+             e.printStackTrace();
+         }
+ 
+-        byte[] audioData = outputStream.toByteArray();
++        byte[] audioData;
++        if (outputStream == null) {
++            // startRecord 因权限/初始化失败提前 return 时 outputStream 未创建
++            return new byte[0];
++        }
++        audioData = outputStream.toByteArray();
+ 
+         try {
+             outputStream.close();
+@@ -138,7 +143,9 @@ public class AudioRecorderHelper {
+             e.printStackTrace();
+         }
+ 
+-        return pcmToWav(audioData, sampleRate, channelConfig == AudioFormat.CHANNEL_IN_MONO ? 1 : 2, 16);
++        byte[] wav = pcmToWav(audioData, sampleRate, channelConfig == AudioFormat.CHANNEL_IN_MONO ? 1 : 2, 16);
++        // pcmToWav 异常时绝不返回 null（调用方主线程直接读 length，null 会崩输入法）
++        return wav == null ? new byte[0] : wav;
+     }
+ 
+     /**
+@@ -192,7 +199,8 @@ public class AudioRecorderHelper {
+         } catch (Exception e) {
+             e.printStackTrace();
+         }
+-        return null;
++        // 保持"永不返回 null"的契约：失败时给空数组，避免调用方空指针崩溃
++        return new byte[0];
+     }
+ 
+     private static void writeInt(ByteArrayOutputStream out, int value) throws IOException {
