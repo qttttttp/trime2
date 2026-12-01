@@ -340,7 +340,7 @@ new file mode 100644
 index 0000000..291157f
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,235 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + * LocalAsrEngine.java — trime2 本地 ASR 识别引擎（sherpa-onnx Java API）
@@ -452,7 +452,7 @@ index 0000000..291157f
 +
 +    private static String recognizeOnline(Context ctx, String id, float[] samples) {
 +        ensureOnline(ctx, id);
-+        OnlineStream stream = sOnline.createStream();
++        OnlineStream stream = sOnline.createStream("");
 +        try {
 +            stream.acceptWaveform(samples, SAMPLE_RATE);
 +            int guard = 0;
@@ -473,29 +473,33 @@ index 0000000..291157f
 +        File tokens = LocalModelManager.tokensFile(ctx, id);
 +        File model = LocalModelManager.modelFile(ctx, id);
 +
-+        OfflineModelConfig.Builder mb = OfflineModelConfig.builder()
-+                .setTokens(tokens.getAbsolutePath())
-+                .setNumThreads(2)
-+                .setProvider("cpu");
++        // sherpa-onnx AAR 打包 kotlin-api：config 为 data class（Java 侧无参构造 + setter），
++        // 识别器构造器需 AssetManager，没有 builder()。
++        OfflineModelConfig mb = new OfflineModelConfig();
++        mb.setTokens(tokens.getAbsolutePath());
++        mb.setNumThreads(2);
++        mb.setProvider("cpu");
 +        if ("sensevoice".equals(id)) {
-+            mb.setSenseVoice(OfflineSenseVoiceModelConfig.builder()
-+                    .setModel(model.getAbsolutePath())
-+                    .setLanguage("auto")
-+                    .setInverseTextNormalization(true)
-+                    .build());
++            OfflineSenseVoiceModelConfig sv = new OfflineSenseVoiceModelConfig();
++            sv.setModel(model.getAbsolutePath());
++            sv.setLanguage("auto");
++            sv.setUseInverseTextNormalization(true);
++            mb.setSenseVoice(sv);
 +        } else if ("paraformer".equals(id)) {
 +            mb.setTeleSpeech(model.getAbsolutePath());
-+        } else { // zipformer → FireRed ASR CTC（中英非流式）
-+            mb.setFireRedAsrCtc(OfflineFireRedAsrCtcModelConfig.builder()
-+                    .setModel(model.getAbsolutePath())
-+                    .build());
++        } else {
++            OfflineFireRedAsrCtcModelConfig fr = new OfflineFireRedAsrCtcModelConfig();
++            fr.setModel(model.getAbsolutePath());
++            mb.setFireRedAsrCtc(fr);
 +        }
-+        OfflineRecognizerConfig cfg = OfflineRecognizerConfig.builder()
-+                .setFeatureConfig(FeatureConfig.builder().setSampleRate(SAMPLE_RATE).setFeatureDim(80).build())
-+                .setOfflineModelConfig(mb.build())
-+                .setDecodingMethod("greedy_search")
-+                .build();
-+        sOffline = new OfflineRecognizer(cfg);
++        FeatureConfig feat = new FeatureConfig();
++        feat.setSampleRate(SAMPLE_RATE);
++        feat.setFeatureDim(80);
++        OfflineRecognizerConfig cfg = new OfflineRecognizerConfig();
++        cfg.setFeatConfig(feat);
++        cfg.setModelConfig(mb);
++        cfg.setDecodingMethod("greedy_search");
++        sOffline = new OfflineRecognizer(ctx.getAssets(), cfg);
 +        sLoadedId = id; sLoadedStream = false; sLastUseMs = System.currentTimeMillis();
 +    }
 +
@@ -504,25 +508,25 @@ index 0000000..291157f
 +        releaseAll();
 +        File dir = LocalModelManager.modelDir(ctx, id);
 +        File tokens = LocalModelManager.tokensFile(ctx, id);
-+        OnlineTransducerModelConfig transducer = OnlineTransducerModelConfig.builder()
-+                .setEncoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath())
-+                .setDecoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath())
-+                .setJoiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath())
-+                .build();
-+        OnlineModelConfig modelConfig = OnlineModelConfig.builder()
-+                .setTransducer(transducer)
-+                .setTokens(tokens.getAbsolutePath())
-+                .setNumThreads(2)
-+                .setProvider("cpu")
-+                .setModelType("zipformer2")
-+                .build();
-+        OnlineRecognizerConfig cfg = OnlineRecognizerConfig.builder()
-+                .setFeatureConfig(FeatureConfig.builder().setSampleRate(SAMPLE_RATE).setFeatureDim(80).build())
-+                .setOnlineModelConfig(modelConfig)
-+                .setDecodingMethod("greedy_search")
-+                .setEnableEndpoint(true)
-+                .build();
-+        sOnline = new OnlineRecognizer(cfg);
++        OnlineTransducerModelConfig transducer = new OnlineTransducerModelConfig();
++        transducer.setEncoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath());
++        transducer.setDecoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath());
++        transducer.setJoiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath());
++        OnlineModelConfig modelConfig = new OnlineModelConfig();
++        modelConfig.setTransducer(transducer);
++        modelConfig.setTokens(tokens.getAbsolutePath());
++        modelConfig.setNumThreads(2);
++        modelConfig.setProvider("cpu");
++        modelConfig.setModelType("zipformer2");
++        FeatureConfig feat2 = new FeatureConfig();
++        feat2.setSampleRate(SAMPLE_RATE);
++        feat2.setFeatureDim(80);
++        OnlineRecognizerConfig cfg = new OnlineRecognizerConfig();
++        cfg.setFeatConfig(feat2);
++        cfg.setModelConfig(modelConfig);
++        cfg.setDecodingMethod("greedy_search");
++        cfg.setEnableEndpoint(true);
++        sOnline = new OnlineRecognizer(ctx.getAssets(), cfg);
 +        sLoadedId = id; sLoadedStream = true; sLastUseMs = System.currentTimeMillis();
 +    }
 +
