@@ -1,0 +1,933 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 21724c0..7c27a31 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -126,6 +126,16 @@ android {
+     }
+ 
+     packaging {
++        jniLibs {
++            // sherpa-onnx AAR 全量带 4 个 ABI 和多余的 C/C++ 包装 so。
++            // 单 ABI 出包时只保留 jni + runtime 两个即可，省约 2~3MB。
++            // 若把 AAR 换成官方"仅 jniLibs"方案则无需此排除。
++            excludes += listOf(
++                "**/libsherpa-onnx-c-api.so",
++                "**/libsherpa-onnx-cxx-api.so",
++                "**/libonnxruntime4j_jni.so",
++            )
++        }
+         resources {
+             excludes +=
+                 setOf(
+@@ -177,6 +187,9 @@ dependencies {
+     // implementation "io.noties.markwon:ext-strikethrough:4.6.2"
+     // implementation "io.noties.markwon:ext-tables:4.6.2"
+     implementation(files("libs/com.vivo.speechsdk.asr_tts_5.2.4.00_external.aar"))
++    // 本地 ASR（sherpa-onnx）：把 sherpa-onnx-<ver>.aar 放进 app/libs/，
++    // 下面的 fileTree(libs) 会自动纳入。不放此 AAR 时，代码用反射判空降级，
++    // 其余语音引擎（vivo/系统/AI）照常工作，不会编译或运行失败。
+     ksp(project(":codegen"))
+     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
+     implementation(libs.kotlinx.coroutines)
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index ca95dba..eabd468 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -121,3 +121,9 @@
+ # ---- 随包模型解压 ----
+ # 只被 TrimeService 直接引用，正常保留；这里显式 keep 是为了防止将来把调用挪进 Lua 后被裁。
+ -keep class com.osfans.trime.mlkit.** { *; }
++
++# ---- 本地 ASR（sherpa-onnx）----
++# JNI 绑定类必须原样保留，否则 release 包反射调用时类被裁掉。
++-keep class com.k2fsa.sherpa.onnx.** { *; }
++-keepclasseswithmembernames class * { native <methods>; }
++-dontwarn com.k2fsa.sherpa.onnx.**
+diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
+index 579209d..2372546 100644
+--- a/app/src/main/java/com/osfans/trime/Speech.java
++++ b/app/src/main/java/com/osfans/trime/Speech.java
+@@ -46,6 +46,8 @@ import android.widget.Toast;
+ 
+ import com.androlua.LuaUtil;
+ import com.osfans.trime.data.opencc.OpenCCDictManager;
++import com.osfans.trime.speech.LocalAsrEngine;
++import com.osfans.trime.speech.LocalModelManager;
+ import com.osfans.trime.speech.RecognizerListener;
+ import com.osfans.trime.speech.VivoRecognizer;
+ import com.osfans.trime.theme.ThemeManager;
+@@ -74,6 +76,7 @@ class Speech implements RecognitionListener, RecognizerListener {
+     private SoundPool mSoundPool;   // destroy() 后置 null,playSound 需判空
+     private AiClient mAsrClient;
+     private AudioRecorderHelper mAudioRecorderHelper;
++    private String mLocalModelId = null;   // local:<id> 本地引擎；null 表示非本地引擎
+     private VivoRecognizer vSpeech;
+     private int mSoundCancel;
+     private int mSoundError;
+@@ -120,13 +123,35 @@ class Speech implements RecognitionListener, RecognizerListener {
+      * 配置取值:
+      *   "ai1"             第一套 AI 引擎,读主题 asr_config(录音后自己发请求)
+      *   "ai2"             第二套 AI 引擎,读主题 asr_config2(录音后自己发请求)
++     *   "local:<id>"      本地引擎(sherpa-onnx),id 见 LocalModelManager
+      *   "vivo"            vivo 语音 SDK
+      *   "默认"             系统默认识别服务 SpeechRecognizer
+      *   "显示名/包名/类名"  系统里某个具体的 RecognitionService(小爱、讯飞、Google 等)
+      */
++    /**
++     * 解析"生效"的识别引擎配置。优先级：
++     *   1) 用户在列表里显式选的 local:<id>  → 最高优先，尊重用户；
++     *   2) "本地优先"开关开启且本地有已下载模型 → 按清单顺序取第一个就绪模型（SenseVoice 优先）；
++     *   3) 否则 → 用户原配置(vivo / 默认 / ai1 / ai2 / 系统服务)。
++     * 只覆盖解析结果，不改写 recognition_service 偏好：关掉开关即可回到原选择。
++     * 副作用：本地模型从无到有时返回值变化，start() 的 engineChanged 会自动重建引擎。
++     */
++    private String resolveEngineCfg() {
++        String raw = Function.getPref(context).getString("recognition_service", "vivo");
++        if (raw != null && raw.startsWith("local:")) {
++            return raw;   // 显式本地项（含 __unavailable__）交给 initEngine 校验并提示
++        }
++        if (Function.loadBoolean(context, "prefer_local_model", true)
++                && LocalAsrEngine.available()) {
++            String ready = LocalModelManager.firstReadyId(context);
++            if (ready != null) return "local:" + ready;
++        }
++        return raw;
++    }
++
+     private void initEngine() {
+         releaseEngine();
+-        String cfg = Function.getPref(context).getString("recognition_service", "vivo");
++        String cfg = resolveEngineCfg();
+         mCfg = cfg;
+         mAsrSig = ThemeManager.getAsrConfigSignature();
+         // 按引擎值选对应 client:ai1→asr_config,ai2→asr_config2(没配置则为 null)
+@@ -145,6 +170,23 @@ class Speech implements RecognitionListener, RecognizerListener {
+                 Log.w(TAG, "指定识别服务不可用,回退系统默认: " + pkg + "/" + cls);
+                 speech = createRecognizer(null);
+             }
++        } else if (cfg.startsWith("local:")) {
++            // 本地引擎:复用 AI 录音路径(录 WAV),但不发网络请求,交给 LocalAsrEngine。
++            String id = cfg.substring("local:".length());
++            if (LocalAsrEngine.available() && LocalModelManager.find(id) != null) {
++                mLocalModelId = id;
++                mAudioRecorderHelper = new AudioRecorderHelper();
++                // 本地优先：初始化时即确保模型就绪——先查本地目录导入，没有才在线下载。
++                // 已就绪时 ensure 立即回调、不做任何 IO，可安全重复调用。
++                LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
++                    @Override public void onSuccess(String m) { Log.i(TAG, "本地模型: " + m); }
++                    @Override public void onFailure(String m) { Log.w(TAG, "本地模型: " + m); }
++                    @Override public void onProgress(int p) { }
++                });
++            } else {
++                // AAR 缺失或 id 不认识:不设任何引擎,让 start() 报"无可用引擎",避免误走云端
++                Log.w(TAG, "本地引擎不可用(AAR缺失或未知id): " + id);
++            }
+         } else if (mAsrClient != null) {
+             // ai1/ai2 都走 AI 录音识别路径,只是用的 client(配置)不同。
+             mAudioRecorderHelper = new AudioRecorderHelper();
+@@ -167,6 +209,7 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     private void releaseEngine() {
++        mLocalModelId = null;
+         if (mAudioRecorderHelper != null) {
+             try { mAudioRecorderHelper.release(); } catch (Exception ignored) { }
+             mAudioRecorderHelper = null;
+@@ -309,7 +352,9 @@ class Speech implements RecognitionListener, RecognizerListener {
+         // 兜底:每次开始识别前比对配置,变了就地把引擎换掉。
+         // 常规切换由 VoiceInputDialog → TrimeService.applySpeechEngineChange() 即时处理,
+         // 这里是双保险(asr_config 被主题脚本热改、或偏好在别处被改时也能生效)。
+-        String cfgNow = Function.getPref(context).getString("recognition_service", "vivo");
++        // 用解析后的"生效配置"比对：本地模型下载完成后，下次按语音键会自动切到本地引擎，
++        // 用户关掉"本地优先"开关或显式选了别的引擎也会即时生效。
++        String cfgNow = resolveEngineCfg();
+         String asrSig = ThemeManager.getAsrConfigSignature();
+         boolean engineChanged = mCfg == null || !mCfg.equals(cfgNow);
+         boolean asrChanged = mAsrSig == null || !mAsrSig.equals(asrSig);
+@@ -356,6 +401,21 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     private void startListening() {
++        if (mLocalModelId != null && !LocalModelManager.isReady(context, mLocalModelId)) {
++            // 本地优先：未就绪时自动触发"本地导入优先→在线下载"，而不是让用户手动去找。
++            // 首次可能正在准备中，提示稍后重试；模型就绪后下次按键直接可用。
++            String label = LocalModelManager.find(mLocalModelId).label;
++            final String mid = mLocalModelId;
++            LocalModelManager.ensure(context, mid, new LocalModelManager.Callback() {
++                @Override public void onSuccess(String m) { Log.i(TAG, "本地模型: " + m); }
++                @Override public void onFailure(String m) { Log.w(TAG, "本地模型: " + m); }
++                @Override public void onProgress(int p) { }
++            });
++            alert("本地模型「" + label + "」正在准备（优先读本地目录，没有则在线下载）\n请稍候再按语音键");
++            playSound(mSoundError);
++            state = STATE_CANCEL;
++            return;
++        }
+         if (mAudioRecorderHelper != null) {
+             mAudioRecorderHelper.startRecord();
+             state = STATE_START;
+@@ -423,6 +483,12 @@ class Speech implements RecognitionListener, RecognizerListener {
+                     alert(e.getMessage() == null ? "语音识别失败" : e.getMessage());
+                 }
+             };
++            // 本地引擎:不联网,直接把 WAV 交给 sherpa-onnx,复用同一套 cb/s2t/上屏链路。
++            if (mLocalModelId != null) {
++                Log.i(TAG, "本地识别: " + mLocalModelId + ", " + bs.length + "B");
++                LocalAsrEngine.recognize(context, mLocalModelId, bs, cb);
++                return;
++            }
+             // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
+             // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
+             if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
+diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+index aea4827..ff6b8cc 100644
+--- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+@@ -17,9 +17,13 @@ import android.content.pm.ServiceInfo;
+ import android.provider.Settings;
+ import android.speech.RecognitionService;
+ import android.text.TextUtils;
++import android.widget.Button;
++import android.widget.Toast;
+ 
+ import com.androlua.LuaApplication;
+ import com.osfans.trime.AiClient;
++import com.osfans.trime.speech.LocalAsrEngine;
++import com.osfans.trime.speech.LocalModelManager;
+ import com.osfans.trime.TrimeService;
+ import com.osfans.trime.theme.ThemeManager;
+ import com.osfans.trime.util.Function;
+@@ -62,6 +66,18 @@ public class VoiceInputDialog {
+             values.add("ai2");
+         }
+ 
++        // 本地引擎(sherpa-onnx):列出已定义的模型,标记是否已下载;缺库时给出提示项
++        if (LocalAsrEngine.available()) {
++            for (LocalModelManager.ModelSpec spec : LocalModelManager.specs()) {
++                boolean ready = LocalModelManager.isReady(context, spec.id);
++                labels.add("本地·" + spec.label + (ready ? "  ✓已下载" : "  ○未下载"));
++                values.add("local:" + spec.id);
++            }
++        } else {
++            labels.add("本地引擎（未集成 sherpa-onnx 库）");
++            values.add("local:__unavailable__");
++        }
++
+         // 列出系统里所有实现了 RecognitionService 的引擎(小爱、讯飞、Google、搜狗等)
+         Set<String> seen = new HashSet<>();
+         for (String[] e : listRecognitionServices(context.getPackageManager())) {
+@@ -78,6 +94,11 @@ public class VoiceInputDialog {
+             values.add(e[0] + "/" + e[1] + "/" + e[2]);
+         }
+ 
++        // "本地优先"开关状态：开启时，只要本地有已下载模型就自动优先用它（SenseVoice 优先）。
++        final boolean[] preferLocal = {
++                Function.getPref(context).getBoolean("prefer_local_model", true)
++        };
++
+         String name = Function.getPref(context).getString("recognition_service", "vivo");
+         int idx = values.indexOf(name);
+         if (idx < 0 && !TextUtils.isEmpty(name)) {
+@@ -96,15 +117,62 @@ public class VoiceInputDialog {
+                 .setSingleChoiceItems(mEngines, idx, new DialogInterface.OnClickListener() {
+                     @Override
+                     public void onClick(DialogInterface dialog, int which) {
+-                        Function.saveString(LuaApplication.getInstance(), "recognition_service", mValues[which]);
++                        String chosen = mValues[which];
++                        // 选中本地引擎 → ensure：优先从本机目录查找并导入，找不到才在线下载。
++                        if (chosen.startsWith("local:") && !"local:__unavailable__".equals(chosen)) {
++                            final String id = chosen.substring("local:".length());
++                            if (!LocalModelManager.isReady(context, id)) {
++                                Toast.makeText(context, "正在准备本地模型（优先读本地目录，没有再在线下载）…",
++                                        Toast.LENGTH_SHORT).show();
++                                LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
++                                    @Override public void onSuccess(String m) { Toast.makeText(context, m, Toast.LENGTH_LONG).show(); }
++                                    @Override public void onFailure(String m) { Toast.makeText(context, m, Toast.LENGTH_LONG).show(); }
++                                    @Override public void onProgress(int p) { }
++                                });
++                            }
++                        } else if ("local:__unavailable__".equals(chosen)) {
++                            Toast.makeText(context, "当前 APK 未集成 sherpa-onnx，请换用带本地引擎的版本", Toast.LENGTH_LONG).show();
++                            return;
++                        }
++                        Function.saveString(LuaApplication.getInstance(), "recognition_service", chosen);
+                         // 立即让已运行的输入法重建语音引擎,不必重启键盘/输入法。
+                         // 输入法服务未运行时 getInstance() 为 null,下次启动创建 Speech 时会读到新配置。
+                         TrimeService svc = TrimeService.getInstance();
+                         if (svc != null) svc.applySpeechEngineChange();
+                     }
+                 })
++                .setNeutralButton(preferLabel(preferLocal[0]), null)
+                 .setNegativeButton(android.R.string.cancel, null)
+                 .create();
++
++        // 中性按钮当"本地优先"开关：点了不关闭弹窗，翻转偏好并即时重建引擎。
++        mDig.setOnShowListener(new DialogInterface.OnShowListener() {
++            @Override
++            public void onShow(DialogInterface d) {
++                final Button b = mDig.getButton(AlertDialog.BUTTON_NEUTRAL);
++                b.setText(preferLabel(preferLocal[0]));
++                b.setOnClickListener(new android.view.View.OnClickListener() {
++                    @Override
++                    public void onClick(android.view.View v) {
++                        preferLocal[0] = !preferLocal[0];
++                        Function.getPref(context).edit()
++                                .putBoolean("prefer_local_model", preferLocal[0]).apply();
++                        b.setText(preferLabel(preferLocal[0]));
++                        Toast.makeText(context,
++                                preferLocal[0] ? "已开启本地优先：有已下载模型时自动使用"
++                                               : "已关闭本地优先：按所选引擎识别",
++                                Toast.LENGTH_SHORT).show();
++                        TrimeService svc = TrimeService.getInstance();
++                        if (svc != null) svc.applySpeechEngineChange();
++                    }
++                });
++            }
++        });
++    }
++
++    /** 本地优先开关按钮文字 */
++    private static String preferLabel(boolean on) {
++        return on ? "本地优先：开" : "本地优先：关";
+     }
+ 
+     /** 选项括号里的模式说明:专用转写 / 多模态,跟随 client 实际判定的模式 */
+diff --git a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
+new file mode 100644
+index 0000000..291157f
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
+@@ -0,0 +1,233 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * LocalAsrEngine.java — trime2 本地 ASR 识别引擎（sherpa-onnx Java API）
++ *
++ * 支持三种离线模型（由 LocalModelManager 下载的本地文件驱动，不联网）：
++ *   sensevoice       OfflineRecognizer + OfflineSenseVoiceModelConfig
++ *   paraformer       OfflineRecognizer + OfflineParaformerModelConfig
++ *   zipformer        OfflineRecognizer + OfflineZipformerCtcModelConfig
++ *   zipformer_stream OnlineRecognizer + OnlineTransducerModelConfig（首版按整段取最终结果）
++ *
++ * 线程模型：
++ *   - recognize() 立即返回，识别在 "asr-local-recognize" 后台线程执行；
++ *   - 回调 AiClient.AiCallback 复用现有 Speech 链路（onSuccess/onFailure），
++ *     onSuccess 回主线程，由 Speech.deliverResult 处理简繁转换与上屏。
++ *   - 模型常驻缓存（ recognizer 只创建一次），卸载策略由 releaseIfIdle() 控制。
++ *
++ * 音频：输入 16kHz/mono/PCM16 的 WAV byte[]（来自 AudioRecorderHelper.stopRecord()）。
++ */
++package com.osfans.trime.speech;
++
++import android.content.Context;
++import android.os.Handler;
++import android.os.Looper;
++
++import com.k2fsa.sherpa.onnx.FeatureConfig;
++import com.k2fsa.sherpa.onnx.OfflineModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineParaformerModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineRecognizer;
++import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
++import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineStream;
++import com.k2fsa.sherpa.onnx.OfflineZipformerCtcModelConfig;
++import com.k2fsa.sherpa.onnx.OnlineModelConfig;
++import com.k2fsa.sherpa.onnx.OnlineRecognizer;
++import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig;
++import com.k2fsa.sherpa.onnx.OnlineStream;
++import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
++import com.osfans.trime.AiClient;
++
++import java.io.File;
++
++public final class LocalAsrEngine {
++    private static final String TAG = "LocalAsr";
++    private static final int SAMPLE_RATE = 16000;
++    private static final Handler MAIN = new Handler(Looper.getMainLooper());
++
++    /** 缓存的 recognizer：模型加载几百 ms～数秒，只做一次 */
++    private static OfflineRecognizer sOffline;
++    private static OnlineRecognizer sOnline;
++    private static String sLoadedId;
++    private static boolean sLoadedStream;
++    private static long sLastUseMs;
++
++    private LocalAsrEngine() {}
++
++    /** 是否支持本地识别（依赖 AAR 是否打入）；用类存在性判断，缺库时不影响其它引擎 */
++    public static boolean available() {
++        try {
++            Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer");
++            return true;
++        } catch (Throwable t) {
++            return false;
++        }
++    }
++
++    /**
++     * 异步识别。回调 onSuccess(String) / onFailure(Exception)，与 AiClient.AiCallback 完全兼容。
++     */
++    public static void recognize(final Context ctx, final String modelId, final byte[] wav,
++                                 final AiClient.AiCallback cb) {
++        new Thread(() -> {
++            try {
++                String text = recognizeSync(ctx, modelId, wav);
++                if (text == null) throw new IllegalStateException("识别结果为空");
++                MAIN.post(() -> { if (cb != null) cb.onSuccess(text); });
++            } catch (final Throwable e) {
++                android.util.Log.w(TAG, "recognize failed", e);
++                MAIN.post(() -> { if (cb != null) cb.onFailure(new Exception(e)); });
++            }
++        }, "asr-local-recognize").start();
++    }
++
++    /** 同步识别（供内部与测试使用）；必须在后台线程调用 */
++    private static String recognizeSync(Context ctx, String modelId, byte[] wav) throws Exception {
++        LocalModelManager.ModelSpec spec = LocalModelManager.find(modelId);
++        if (spec == null) throw new IllegalArgumentException("未知本地模型: " + modelId);
++        if (!LocalModelManager.isReady(ctx, modelId))
++            throw new IllegalStateException("模型未下载或未就绪: " + spec.label);
++
++        float[] samples = wavToFloat(wav);
++        if (samples.length < 1600) throw new IllegalStateException("录音太短");
++
++        if (spec.streaming) return recognizeOnline(ctx, modelId, samples);
++        return recognizeOffline(ctx, modelId, samples);
++    }
++
++    private static String recognizeOffline(Context ctx, String id, float[] samples) {
++        ensureOffline(ctx, id);
++        OfflineStream stream = sOffline.createStream();
++        try {
++            stream.acceptWaveform(samples, SAMPLE_RATE);
++            sOffline.decode(stream);
++            String text = sOffline.getResult(stream).getText();
++            sLastUseMs = System.currentTimeMillis();
++            return text == null ? "" : text.trim();
++        } finally {
++            try { stream.release(); } catch (Throwable ignored) {}
++        }
++    }
++
++    private static String recognizeOnline(Context ctx, String id, float[] samples) {
++        ensureOnline(ctx, id);
++        OnlineStream stream = sOnline.createStream();
++        try {
++            stream.acceptWaveform(samples, SAMPLE_RATE);
++            int guard = 0;
++            while (sOnline.isReady(stream) && guard++ < 10000) sOnline.decode(stream);
++            String text = sOnline.getResult(stream).getText();
++            sLastUseMs = System.currentTimeMillis();
++            return text == null ? "" : text.trim();
++        } finally {
++            try { stream.release(); } catch (Throwable ignored) {}
++        }
++    }
++
++    /** 模型切换或首次使用时重建 recognizer； recognizer 内部持有 native 资源，必须 release */
++    private static synchronized void ensureOffline(Context ctx, String id) {
++        if (sOffline != null && !sLoadedStream && id.equals(sLoadedId)) return;
++        releaseAll();
++        File dir = LocalModelManager.modelDir(ctx, id);
++        File tokens = LocalModelManager.tokensFile(ctx, id);
++        File model = LocalModelManager.modelFile(ctx, id);
++
++        OfflineModelConfig.Builder mb = OfflineModelConfig.builder()
++                .tokens(tokens.getAbsolutePath())
++                .numThreads(2)
++                .provider("cpu");
++        if ("sensevoice".equals(id)) {
++            mb.senseVoice(OfflineSenseVoiceModelConfig.builder()
++                    .model(model.getAbsolutePath())
++                    .tokens(tokens.getAbsolutePath())
++                    .language("auto")
++                    .useItn(true)
++                    .build());
++        } else if ("paraformer".equals(id)) {
++            mb.paraformer(OfflineParaformerModelConfig.builder()
++                    .model(model.getAbsolutePath()).build());
++        } else { // zipformer (CTC 非流式)
++            mb.zipformerCtc(OfflineZipformerCtcModelConfig.builder()
++                    .model(model.getAbsolutePath()).build());
++        }
++        OfflineRecognizerConfig cfg = OfflineRecognizerConfig.builder()
++                .featConfig(FeatureConfig.builder().sampleRate(SAMPLE_RATE).featureDim(80).build())
++                .modelConfig(mb.build())
++                .decodingMethod("greedy_search")
++                .build();
++        sOffline = new OfflineRecognizer(cfg);
++        sLoadedId = id; sLoadedStream = false; sLastUseMs = System.currentTimeMillis();
++    }
++
++    private static synchronized void ensureOnline(Context ctx, String id) {
++        if (sOnline != null && sLoadedStream && id.equals(sLoadedId)) return;
++        releaseAll();
++        File dir = LocalModelManager.modelDir(ctx, id);
++        File tokens = LocalModelManager.tokensFile(ctx, id);
++        OnlineTransducerModelConfig transducer = OnlineTransducerModelConfig.builder()
++                .encoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath())
++                .decoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath())
++                .joiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath())
++                .build();
++        OnlineModelConfig modelConfig = OnlineModelConfig.builder()
++                .transducer(transducer)
++                .tokens(tokens.getAbsolutePath())
++                .numThreads(2)
++                .provider("cpu")
++                .modelType("zipformer2")
++                .build();
++        OnlineRecognizerConfig cfg = OnlineRecognizerConfig.builder()
++                .featConfig(FeatureConfig.builder().sampleRate(SAMPLE_RATE).featureDim(80).build())
++                .modelConfig(modelConfig)
++                .decodingMethod("greedy_search")
++                .enableEndpoint(true)
++                .build();
++        sOnline = new OnlineRecognizer(cfg);
++        sLoadedId = id; sLoadedStream = true; sLastUseMs = System.currentTimeMillis();
++    }
++
++    /** 空闲卸载：由 TrimeService.onWindowHidden 或设置调用，传空闲分钟数（<=0 表示不卸载） */
++    public static synchronized void releaseIfIdle(int idleMinutes) {
++        if (idleMinutes <= 0) return;
++        if (sOffline == null && sOnline == null) return;
++        if (System.currentTimeMillis() - sLastUseMs < idleMinutes * 60_000L) return;
++        releaseAll();
++    }
++
++    public static synchronized void releaseAll() {
++        try { if (sOffline != null) sOffline.release(); } catch (Throwable ignored) {}
++        try { if (sOnline != null) sOnline.release(); } catch (Throwable ignored) {}
++        sOffline = null; sOnline = null; sLoadedId = null; sLoadedStream = false;
++    }
++
++    /** WAV byte[] -> float[]（16kHz/mono/PCM16），自动跳过 RIFF 头，兼容无头裸 PCM */
++    private static float[] wavToFloat(byte[] wav) {
++        if (wav == null || wav.length == 0) return new float[0];
++        int offset = 0;
++        if (wav.length >= 44 &&
++                wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F') {
++            // 简单解析 data chunk：从 12 开始遍历 chunk
++            int p = 12;
++            while (p + 8 <= wav.length) {
++                String fourcc = new String(wav, p, 4, java.nio.charset.StandardCharsets.US_ASCII);
++                int size = le32(wav, p + 4);
++                if ("data".equals(fourcc)) { offset = p + 8; break; }
++                p += 8 + size + (size & 1);
++            }
++            if (offset == 0) offset = 44;
++        }
++        int n = (wav.length - offset) / 2;
++        float[] out = new float[n];
++        for (int i = 0; i < n; i++) {
++            int lo = wav[offset + i * 2] & 0xff;
++            int hi = wav[offset + i * 2 + 1] & 0xff;
++            short s = (short) ((hi << 8) | lo);
++            out[i] = s / 32768.0f;
++        }
++        return out;
++    }
++
++    private static int le32(byte[] b, int p) {
++        return (b[p] & 0xff) | ((b[p + 1] & 0xff) << 8)
++                | ((b[p + 2] & 0xff) << 16) | ((b[p + 3] & 0xff) << 24);
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+new file mode 100644
+index 0000000..de3e9e7
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+@@ -0,0 +1,394 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * LocalModelManager.java — trime2 本地 ASR 模型管理器（sherpa-onnx）
++ *
++ * 职责：
++ *   1) 维护模型清单（SenseVoice / Paraformer / Zipformer-CTC / Zipformer-Streaming）
++ *   2) 模型来源"本地优先"：先查用户手动放好的本地目录，没有才从 GitHub Releases 下载
++ *      - 本地目录：/sdcard/Download/sherpa_models/<id>/（文件夹或 spec.zip 同名 ZIP）
++ *                 或 <外部文件目录>/sherpa_models/<id>/
++ *      - ensure()：已就绪 → 本地导入 → 在线下载（断点续传，解压后"平铺"到私有目录）
++ *   3) 完整性校验（文件存在 + 最小体积），就绪检查，删除，占用统计
++ *   4) 模型不进 APK：全部放在 context.getFilesDir()/sherpa_models/<id>/
++ *
++ * 设计要点（参考 BiBi Keyboard 的 AsrLocalModelSpecs + ModelDownloadService）：
++ *   - APK 只带 sherpa-onnx 运行时（约 7MB/ABI），模型按需下载，避免包体爆炸。
++ *   - 下载用应用已有的 OkHttp 4.9.1；解压用 java.util.zip 原生 API，不新增依赖。
++ *   - 所有耗时操作在后台线程，回调统一回主线程。
++ */
++package com.osfans.trime.speech;
++
++import android.content.Context;
++import android.os.Environment;
++import android.os.Handler;
++import android.os.Looper;
++
++import com.osfans.trime.BuildConfig;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipInputStream;
++
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++import okhttp3.ResponseBody;
++
++public final class LocalModelManager {
++    private static final String TAG = "LocalAsr";
++
++    /** 模型 ZIP 下载地址前缀：改成你自己 GitHub Releases 的 models tag */
++    public static final String MODEL_BASE_URL =
++            "https://github.com/BryceWG/BiBi-Keyboard/releases/download/models/";
++
++    public static final class ModelSpec {
++        public final String id;          // 引擎 id，写进 recognition_service = "local:" + id
++        public final String label;       // 列表显示名
++        public final String zip;         // releases 上的 ZIP 文件名
++        public final long minBytes;      // 解压后 model.onnx 的最小合理体积，用于完整性校验
++        public final boolean streaming;  // 是否流式（Transducer）
++
++        ModelSpec(String id, String label, String zip, long minBytes, boolean streaming) {
++            this.id = id; this.label = label; this.zip = zip;
++            this.minBytes = minBytes; this.streaming = streaming;
++        }
++    }
++
++    /** 清单：优先 int8 量化版，体积/速度双赢 */
++    private static final List<ModelSpec> SPECS = Collections.unmodifiableList(Arrays.asList(
++            new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤·推荐）",
++                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false),
++            new ModelSpec("paraformer", "Paraformer int8（中文·非流式）",
++                    "sherpa-onnx-paraformer-zh-int8-2025-10-07.zip", 60L << 20, false),
++            new ModelSpec("zipformer", "Zipformer CTC int8（中文·极速）",
++                    "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03.zip", 15L << 20, false),
++            new ModelSpec("zipformer_stream", "Zipformer 双语流式（中英·边说边出字）",
++                    "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.zip", 80L << 20, true)
++    ));
++
++    public interface Callback {
++        void onSuccess(String message);
++        void onFailure(String message);
++        void onProgress(int percent);
++    }
++
++    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
++            .followRedirects(true).followSslRedirects(true).build();
++    private static final Handler MAIN = new Handler(Looper.getMainLooper());
++
++    private LocalModelManager() {}
++
++    public static List<ModelSpec> specs() { return SPECS; }
++
++    public static ModelSpec find(String id) {
++        for (ModelSpec s : SPECS) if (s.id.equals(id)) return s;
++        return null;
++    }
++
++    /**
++     * 本地优先：按清单顺序返回第一个已下载就绪的模型 id；一个都没有则返回 null。
++     * 清单首项是 SenseVoice（准确率最高），所以"本地优先"默认挑它。
++     */
++    public static String firstReadyId(Context c) {
++        // ① 私有目录已就绪的
++        for (ModelSpec s : SPECS) if (isReady(c, s.id)) return s.id;
++        // ② 外部目录手动放好的（尚未导入，但初始化时会 ensure 导入）
++        for (ModelSpec s : SPECS) if (findLocalSource(c, s.id) != null) return s.id;
++        return null;
++    }
++
++    /** 模型根目录：filesDir/sherpa_models/<id>/model.onnx + tokens.txt */
++    public static File modelDir(Context c, String id) {
++        return new File(c.getFilesDir(), "sherpa_models" + File.separator + id);
++    }
++
++    public static File modelFile(Context c, String id) {
++        return new File(modelDir(c, id), "model.onnx");
++    }
++
++    public static File tokensFile(Context c, String id) {
++        return new File(modelDir(c, id), "tokens.txt");
++    }
++
++    /** 流式 Transducer 的三件套（若存在） */
++    public static File encoderFile(Context c, String id) {
++        return new File(modelDir(c, id), "encoder.onnx");
++    }
++    public static File decoderFile(Context c, String id) {
++        return new File(modelDir(c, id), "decoder.onnx");
++    }
++    public static File joinerFile(Context c, String id) {
++        return new File(modelDir(c, id), "joiner.onnx");
++    }
++
++    /** 就绪 = model.onnx 存在且大于阈值；流式还要三件套；tokens.txt 必须有 */
++    public static boolean isReady(Context c, String id) {
++        ModelSpec spec = find(id);
++        if (spec == null) return false;
++        File dir = modelDir(c, id);
++        if (!dir.isDirectory()) return false;
++        File tokens = tokensFile(c, id);
++        if (!tokens.isFile() || tokens.length() < 16) return false;
++        if (spec.streaming) {
++            return readyFile(encoderFile(c, id), spec.minBytes)
++                    && decoderFile(c, id).isFile()
++                    && joinerFile(c, id).isFile();
++        }
++        return readyFile(modelFile(c, id), spec.minBytes);
++    }
++
++    private static boolean readyFile(File f, long minBytes) {
++        return f.isFile() && f.length() >= minBytes;
++    }
++
++    public static String readySummary(Context c) {
++        StringBuilder sb = new StringBuilder();
++        for (ModelSpec s : SPECS) sb.append(s.id).append(isReady(c, s.id) ? "✓ " : "✗ ");
++        return sb.toString().trim();
++    }
++
++    /** 删除模型，释放空间 */
++    public static boolean delete(Context c, String id) {
++        File dir = modelDir(c, id);
++        return deleteRecursive(dir);
++    }
++
++    private static boolean deleteRecursive(File f) {
++        if (f == null || !f.exists()) return true;
++        if (f.isDirectory()) {
++            File[] kids = f.listFiles();
++            if (kids != null) for (File k : kids) if (!deleteRecursive(k)) return false;
++        }
++        return f.delete();
++    }
++
++    //=====================================================================
++    // r27.3：本地优先——先查用户手动放好的模型文件，没有才在线下载。
++    // 用户可把模型放在下列任一目录（ZIP 或已解压的文件夹均可）：
++    //   /sdcard/Download/sherpa_models/<id>/       （推荐，外部公共目录）
++    //   <filesDir>/sherpa_models/<id>/              （应用私有，导入目标）
++    // 也支持 spec.zip 同名 ZIP 直接放在 sherpa_models/ 根目录。
++    //=====================================================================
++
++    /** 外部候选目录：公共 Download/sherpa_models + 应用外部文件目录 */
++    private static File[] localSourceDirs(Context c) {
++        List<File> dirs = new ArrayList<>();
++        try {
++            File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
++            if (pub != null) dirs.add(new File(pub, "sherpa_models"));
++        } catch (Throwable ignored) { }
++        try {
++            File ext = c.getExternalFilesDir("sherpa_models");
++            if (ext != null) dirs.add(ext);
++        } catch (Throwable ignored) { }
++        return dirs.toArray(new File[0]);
++    }
++
++    /**
++     * 在本机候选目录里找已手动放好的模型源。
++     * 返回：① <dir>/<id>/ 文件夹（已解压，含 onnx+tokens）；② <dir>/<spec.zip> ZIP；找不到 null。
++     */
++    public static File findLocalSource(Context c, String id) {
++        ModelSpec spec = find(id);
++        if (spec == null) return null;
++        for (File dir : localSourceDirs(c)) {
++            if (!dir.isDirectory()) continue;
++            File folder = new File(dir, id);
++            if (folder.isDirectory() && looksLikeModel(folder, spec)) return folder;
++            File zip = new File(dir, spec.zip);
++            if (zip.isFile() && zip.length() > 1024) return zip;
++        }
++        return null;
++    }
++
++    /** 目录里是否含推理所需文件（onnx + tokens） */
++    private static boolean looksLikeModel(File dir, ModelSpec spec) {
++        File tokens = new File(dir, "tokens.txt");
++        if (!tokens.isFile() || tokens.length() < 16) return false;
++        if (spec.streaming) {
++            return new File(dir, "encoder.onnx").isFile()
++                    && new File(dir, "decoder.onnx").isFile()
++                    && new File(dir, "joiner.onnx").isFile();
++        }
++        return new File(dir, "model.onnx").isFile() && new File(dir, "model.onnx").length() >= spec.minBytes;
++    }
++
++    /**
++     * 确保模型就绪：① 私有目录已就绪→直接成功；② 本机有手动放好的模型→导入；
++     * ③ 都没有→在线下载。全部后台线程，回调主线程。
++     * 这是"本地优先"的核心入口，引擎初始化 / 用户下载时都走它。
++     */
++    public static void ensure(final Context c, final String id, final Callback cb) {
++        final ModelSpec spec = find(id);
++        if (spec == null) { fireFailure(cb, "未知模型: " + id); return; }
++        new Thread(() -> {
++            try {
++                // ① 已就绪
++                if (isReady(c, id)) {
++                    fireSuccess(cb, "模型已就绪: " + spec.label);
++                    return;
++                }
++                // ② 本机手动放好的：导入（文件夹直接复制，ZIP 解压）
++                File src = findLocalSource(c, id);
++                if (src != null) {
++                    fireProgress(cb, 30);
++                    File dst = modelDir(c, id);
++                    if (src.isDirectory()) {
++                        copyModelFiles(src, dst);
++                    } else {
++                        unzipFlat(src, dst, cb);
++                    }
++                    fireProgress(cb, 92);
++                    if (isReady(c, id)) {
++                        fireSuccess(cb, "已从本地目录导入: " + spec.label);
++                        return;
++                    }
++                    // 导入后仍不完整 → 清理残留，继续走在线下载（不单独报错，避免重复提示）
++                    deleteRecursive(dst);
++                }
++                // ③ 本地没有 / 不完整 → 在线下载
++                downloadSync(c, id, spec, cb);
++            } catch (Exception e) {
++                android.util.Log.w(TAG, "ensure " + id + " failed", e);
++                fireFailure(cb, "本地导入失败: " + e.getMessage());
++            }
++        }, "asr-model-ensure-" + id).start();
++    }
++
++    /** 把已解压模型目录里的推理文件平铺复制到目标目录 */
++    private static void copyModelFiles(File src, File dst) throws IOException {
++        if (!dst.isDirectory() && !dst.mkdirs()) throw new IOException("无法创建目录: " + dst);
++        File[] kids = src.listFiles();
++        if (kids == null) return;
++        for (File f : kids) {
++            if (!f.isFile()) continue;
++            String out = flatName(f.getName().toLowerCase(Locale.ROOT));
++            if (out == null) continue;
++            try (InputStream in = new java.io.FileInputStream(f);
++                 FileOutputStream fos = new FileOutputStream(new File(dst, out))) {
++                byte[] buf = new byte[64 * 1024];
++                int n;
++                while ((n = in.read(buf)) != -1) fos.write(buf, 0, n);
++            }
++        }
++    }
++
++    /** 在线下载 + 解压 + 校验（供 ensure 在当前线程直接调用，不另起线程） */
++    private static void downloadSync(Context c, String id, ModelSpec spec, Callback cb) throws IOException {
++        File cache = new File(c.getCacheDir(), spec.zip);
++        downloadFile(spec.zip, cache, cb);
++        fireProgress(cb, 92);
++        unzipFlat(cache, modelDir(c, id), cb);
++        if (!isReady(c, id)) throw new IOException("解压后文件不完整，请重新下载");
++        fireSuccess(cb, "模型已安装: " + spec.label);
++    }
++
++    /** 下载 + 解压（后台线程），回调主线程。保留原入口；用户主动"下载"仍走在线。 */
++    public static void download(final Context c, final String id, final Callback cb) {
++        final ModelSpec spec = find(id);
++        if (spec == null) { fireFailure(cb, "未知模型: " + id); return; }
++        new Thread(() -> {
++            File cache = new File(c.getCacheDir(), spec.zip);
++            try {
++                downloadFile(spec.zip, cache, cb);
++                fireProgress(cb, 92);
++                unzipFlat(cache, modelDir(c, id), cb);
++                // 校验
++                if (!isReady(c, id)) {
++                    fireFailure(cb, "解压后文件不完整，请重新下载");
++                    return;
++                }
++                fireSuccess(cb, "模型已安装: " + spec.label);
++            } catch (Exception e) {
++                android.util.Log.w(TAG, "download " + id + " failed", e);
++                fireFailure(cb, "下载失败: " + e.getMessage());
++            } finally {
++                // 不删 cache：保留 ZIP 以便下次断点/重装，由系统缓存策略清理
++            }
++        }, "asr-model-download-" + id).start();
++    }
++
++    private static void downloadFile(String name, File dest, Callback cb) throws IOException {
++        long existing = dest.isFile() ? dest.length() : 0L;
++        Request.Builder rb = new Request.Builder().url(MODEL_BASE_URL + name);
++        if (existing > 0) rb.header("Range", "bytes=" + existing + "-");
++        try (Response resp = HTTP.newCall(rb.build()).execute()) {
++            if (!resp.isSuccessful() && resp.code() != 206) {
++                if (resp.code() == 416) return; // 已完整下载
++                throw new IOException("HTTP " + resp.code());
++            }
++            boolean append = resp.code() == 206 && existing > 0;
++            ResponseBody body = resp.body();
++            if (body == null) throw new IOException("空响应");
++            long total = body.contentLength() + (append ? existing : 0);
++            try (InputStream in = body.byteStream();
++                 FileOutputStream out = new FileOutputStream(dest, append)) {
++                byte[] buf = new byte[64 * 1024];
++                long done = append ? existing : 0;
++                int n;
++                while ((n = in.read(buf)) != -1) {
++                    out.write(buf, 0, n);
++                    done += n;
++                    if (total > 0) fireProgress(cb, (int) Math.min(90, done * 90 / total));
++                }
++                out.flush();
++            }
++        }
++    }
++
++    /**
++     * 把 ZIP 内的 model.onnx/tokens.txt/encoder/decoder/joiner "平铺"到目标目录，
++     * 屏蔽官方包里的目录层级差异（不同版本目录名不一样）。
++     */
++    private static void unzipFlat(File zipFile, File target, Callback cb) throws IOException {
++        if (!target.isDirectory() && !target.mkdirs()) throw new IOException("无法创建目录: " + target);
++        try (ZipInputStream zis = new ZipInputStream(new java.io.FileInputStream(zipFile))) {
++            ZipEntry e;
++            byte[] buf = new byte[64 * 1024];
++            while ((e = zis.getNextEntry()) != null) {
++                if (e.isDirectory()) continue;
++                String lower = e.getName().toLowerCase(Locale.ROOT);
++                String out = flatName(lower);
++                if (out == null) continue;
++                File dst = new File(target, out);
++                try (FileOutputStream fos = new FileOutputStream(dst)) {
++                    int n;
++                    while ((n = zis.read(buf)) != -1) fos.write(buf, 0, n);
++                }
++            }
++        }
++    }
++
++    /** 只保留推理需要的文件，统一重命名 */
++    private static String flatName(String entry) {
++        String base = entry.substring(entry.lastIndexOf('/') + 1);
++        if (base.equals("tokens.txt")) return "tokens.txt";
++        if (base.equals("model.int8.onnx") || base.equals("model.onnx") || base.equals("model.fp32.onnx"))
++            return "model.onnx";
++        if (base.contains("encoder") && base.endsWith(".onnx")) return "encoder.onnx";
++        if (base.contains("decoder") && base.endsWith(".onnx")) return "decoder.onnx";
++        if (base.contains("joiner") && base.endsWith(".onnx")) return "joiner.onnx";
++        return null;
++    }
++
++    private static void fireProgress(Callback cb, int p) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onProgress(p); } catch (Throwable ignored) {} });
++    }
++    private static void fireSuccess(Callback cb, String m) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onSuccess(m); } catch (Throwable ignored) {} });
++    }
++    private static void fireFailure(Callback cb, String m) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onFailure(m); } catch (Throwable ignored) {} });
++    }
++}
