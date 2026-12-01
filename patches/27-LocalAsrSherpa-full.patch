@@ -225,16 +225,16 @@ new file mode 100644
 index 0000000..291157f
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,231 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + * LocalAsrEngine.java — trime2 本地 ASR 识别引擎（sherpa-onnx Java API）
 + *
 + * 支持三种离线模型（由 LocalModelManager 下载的本地文件驱动，不联网）：
 + *   sensevoice       OfflineRecognizer + OfflineSenseVoiceModelConfig
-+ *   paraformer       OfflineRecognizer + OfflineParaformerModelConfig
-+ *   zipformer        OfflineRecognizer + OfflineZipformerCtcModelConfig
-+ *   zipformer_stream OnlineRecognizer + OnlineTransducerModelConfig（首版按整段取最终结果）
++ *   paraformer       OfflineRecognizer + OfflineModelConfig.setTeleSpeech（TeleSpeech CTC 中文非流式）
++ *   zipformer        OfflineRecognizer + OfflineModelConfig.setFireRedAsrCtc（FireRed ASR CTC 中英非流式）
++ *   zipformer_stream OnlineRecognizer + OnlineTransducerModelConfig（X-ASR-480ms 流式）
 + *
 + * 线程模型：
 + *   - recognize() 立即返回，识别在 "asr-local-recognize" 后台线程执行；
@@ -252,12 +252,11 @@ index 0000000..291157f
 +
 +import com.k2fsa.sherpa.onnx.FeatureConfig;
 +import com.k2fsa.sherpa.onnx.OfflineModelConfig;
-+import com.k2fsa.sherpa.onnx.OfflineParaformerModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineFireRedAsrCtcModelConfig;
 +import com.k2fsa.sherpa.onnx.OfflineRecognizer;
 +import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
 +import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig;
 +import com.k2fsa.sherpa.onnx.OfflineStream;
-+import com.k2fsa.sherpa.onnx.OfflineZipformerCtcModelConfig;
 +import com.k2fsa.sherpa.onnx.OnlineModelConfig;
 +import com.k2fsa.sherpa.onnx.OnlineRecognizer;
 +import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig;
@@ -360,27 +359,26 @@ index 0000000..291157f
 +        File model = LocalModelManager.modelFile(ctx, id);
 +
 +        OfflineModelConfig.Builder mb = OfflineModelConfig.builder()
-+                .tokens(tokens.getAbsolutePath())
-+                .numThreads(2)
-+                .provider("cpu");
++                .setTokens(tokens.getAbsolutePath())
++                .setNumThreads(2)
++                .setProvider("cpu");
 +        if ("sensevoice".equals(id)) {
-+            mb.senseVoice(OfflineSenseVoiceModelConfig.builder()
-+                    .model(model.getAbsolutePath())
-+                    .tokens(tokens.getAbsolutePath())
-+                    .language("auto")
-+                    .useItn(true)
++            mb.setSenseVoice(OfflineSenseVoiceModelConfig.builder()
++                    .setModel(model.getAbsolutePath())
++                    .setLanguage("auto")
++                    .setInverseTextNormalization(true)
 +                    .build());
 +        } else if ("paraformer".equals(id)) {
-+            mb.paraformer(OfflineParaformerModelConfig.builder()
-+                    .model(model.getAbsolutePath()).build());
-+        } else { // zipformer (CTC 非流式)
-+            mb.zipformerCtc(OfflineZipformerCtcModelConfig.builder()
-+                    .model(model.getAbsolutePath()).build());
++            mb.setTeleSpeech(model.getAbsolutePath());
++        } else { // zipformer → FireRed ASR CTC（中英非流式）
++            mb.setFireRedAsrCtc(OfflineFireRedAsrCtcModelConfig.builder()
++                    .setModel(model.getAbsolutePath())
++                    .build());
 +        }
 +        OfflineRecognizerConfig cfg = OfflineRecognizerConfig.builder()
-+                .featConfig(FeatureConfig.builder().sampleRate(SAMPLE_RATE).featureDim(80).build())
-+                .modelConfig(mb.build())
-+                .decodingMethod("greedy_search")
++                .setFeatureConfig(FeatureConfig.builder().setSampleRate(SAMPLE_RATE).setFeatureDim(80).build())
++                .setOfflineModelConfig(mb.build())
++                .setDecodingMethod("greedy_search")
 +                .build();
 +        sOffline = new OfflineRecognizer(cfg);
 +        sLoadedId = id; sLoadedStream = false; sLastUseMs = System.currentTimeMillis();
@@ -392,22 +390,22 @@ index 0000000..291157f
 +        File dir = LocalModelManager.modelDir(ctx, id);
 +        File tokens = LocalModelManager.tokensFile(ctx, id);
 +        OnlineTransducerModelConfig transducer = OnlineTransducerModelConfig.builder()
-+                .encoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath())
-+                .decoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath())
-+                .joiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath())
++                .setEncoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath())
++                .setDecoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath())
++                .setJoiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath())
 +                .build();
 +        OnlineModelConfig modelConfig = OnlineModelConfig.builder()
-+                .transducer(transducer)
-+                .tokens(tokens.getAbsolutePath())
-+                .numThreads(2)
-+                .provider("cpu")
-+                .modelType("zipformer2")
++                .setTransducer(transducer)
++                .setTokens(tokens.getAbsolutePath())
++                .setNumThreads(2)
++                .setProvider("cpu")
++                .setModelType("zipformer2")
 +                .build();
 +        OnlineRecognizerConfig cfg = OnlineRecognizerConfig.builder()
-+                .featConfig(FeatureConfig.builder().sampleRate(SAMPLE_RATE).featureDim(80).build())
-+                .modelConfig(modelConfig)
-+                .decodingMethod("greedy_search")
-+                .enableEndpoint(true)
++                .setFeatureConfig(FeatureConfig.builder().setSampleRate(SAMPLE_RATE).setFeatureDim(80).build())
++                .setOnlineModelConfig(modelConfig)
++                .setDecodingMethod("greedy_search")
++                .setEnableEndpoint(true)
 +                .build();
 +        sOnline = new OnlineRecognizer(cfg);
 +        sLoadedId = id; sLoadedStream = true; sLastUseMs = System.currentTimeMillis();
@@ -470,7 +468,7 @@ index 0000000..de3e9e7
 + * LocalModelManager.java — trime2 本地 ASR 模型管理器（sherpa-onnx）
 + *
 + * 职责：
-+ *   1) 维护模型清单（SenseVoice / Paraformer / Zipformer-CTC / Zipformer-Streaming）
++ *   1) 维护模型清单（SenseVoice / TeleSpeech-CTC / FireRed-CTC / X-ASR-流式）
 + *   2) 模型来源"本地优先"：先查用户手动放好的本地目录，没有才从 GitHub Releases 下载
 + *      - 本地目录：/sdcard/Download/sherpa_models/<id>/（文件夹或 spec.zip 同名 ZIP）
 + *                 或 <外部文件目录>/sherpa_models/<id>/
@@ -533,12 +531,12 @@ index 0000000..de3e9e7
 +    private static final List<ModelSpec> SPECS = Collections.unmodifiableList(Arrays.asList(
 +            new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤·推荐）",
 +                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false),
-+            new ModelSpec("paraformer", "Paraformer int8（中文·非流式）",
-+                    "sherpa-onnx-paraformer-zh-int8-2025-10-07.zip", 60L << 20, false),
-+            new ModelSpec("zipformer", "Zipformer CTC int8（中文·极速）",
-+                    "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03.zip", 15L << 20, false),
-+            new ModelSpec("zipformer_stream", "Zipformer 双语流式（中英·边说边出字）",
-+                    "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.zip", 80L << 20, true)
++            new ModelSpec("paraformer", "TeleSpeech CTC int8（中文·非流式）",
++                    "sherpa-onnx-telespeech-ctc-int8-zh-2024-06-04.zip", 10L << 20, false),
++            new ModelSpec("zipformer", "FireRed ASR CTC（中英·非流式）",
++                    "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.zip", 10L << 20, false),
++            new ModelSpec("zipformer_stream", "X-ASR 流式（中英·边说边出字）",
++                    "sherpa-onnx-streaming-x-asr-480ms-zh-en.zip", 40L << 20, true)
 +    ));
 +
 +    public interface Callback {
