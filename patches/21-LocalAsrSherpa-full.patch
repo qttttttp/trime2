@@ -1,5 +1,5 @@
 diff --git a/app/build.gradle.kts b/app/build.gradle.kts
-index 2bbf690..c80db42 100644
+index 80cce6f..58dd299 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
 @@ -5,6 +5,8 @@
@@ -75,19 +75,22 @@ index 2bbf690..c80db42 100644
      implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
      implementation(libs.kotlinx.coroutines)
 diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
-index bb5db78..7a11fd0 100644
+index ca95dba..d6a74ee 100644
 --- a/app/proguard-rules.pro
 +++ b/app/proguard-rules.pro
-@@ -101,3 +101,9 @@
- }
+@@ -102,6 +102,12 @@
  # 如果你还没有 OkHttp 的基础混淆规则，建议一并加上
  -keepattributes Signature, InnerClasses, AnnotationDefault
-+
+ 
 +# ---- 本地 ASR（sherpa-onnx）----
 +# JNI 绑定类必须原样保留，否则 release 包反射调用时类被裁掉。
 +-keep class com.k2fsa.sherpa.onnx.** { *; }
 +-keepclasseswithmembernames class * { native <methods>; }
 +-dontwarn com.k2fsa.sherpa.onnx.**
++
+ # ---- ML Kit 数字墨水 ----
+ # 这类 API 通过 Lua 的 luajava.bindClass 反射调用，R8 静态分析看不到引用，
+ # 不 keep 会被整包裁掉，运行时抛 ClassNotFoundException。
 diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
 index 579209d..9d3bc16 100644
 --- a/app/src/main/java/com/osfans/trime/Speech.java

@@ -1,7 +1,8 @@
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 0dfe47a..a85d407 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -8,6 +8,10 @@
+@@ -8,6 +8,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
  
  <manifest xmlns:android="http://schemas.android.com/apk/res/android"
      xmlns:tools="http://schemas.android.com/tools">
@@ -12,7 +13,7 @@ diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
      <uses-permission android:name="android.permission.INTERNET" />
      <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
      <uses-permission android:name="android.permission.VIBRATE" />
-@@ -17,6 +21,25 @@
+@@ -17,6 +21,25 @@ SPDX-License-Identifier: GPL-3.0-or-later
      <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
      <uses-permission android:name="android.permission.RECORD_AUDIO" />
      <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -38,7 +39,7 @@ diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
      <application
          android:name="com.androlua.LuaApplication"
          android:allowBackup="true"
-@@ -52,7 +75,6 @@
+@@ -52,7 +75,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
                  android:resource="@xml/provider_paths" />
          </provider>
  
@@ -47,9 +48,10 @@ diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
          <activity
              android:name="com.osfans.trime.PrefLauncher"
 diff --git a/app/src/main/assets/themes/default/main.lua b/app/src/main/assets/themes/default/main.lua
+index 30c7ee7..f96c4ca 100644
 --- a/app/src/main/assets/themes/default/main.lua
 +++ b/app/src/main/assets/themes/default/main.lua
-@@ -25,14 +25,34 @@
+@@ -25,14 +25,34 @@ ai_config = {
      extra_params="",--扩展参数，json字符串或table
  }
  
@@ -89,9 +91,10 @@ diff --git a/app/src/main/assets/themes/default/main.lua b/app/src/main/assets/t
  
  action_labels = {
 diff --git a/app/src/main/java/com/osfans/trime/AiClient.java b/app/src/main/java/com/osfans/trime/AiClient.java
+index 5882299..49b4a57 100644
 --- a/app/src/main/java/com/osfans/trime/AiClient.java
 +++ b/app/src/main/java/com/osfans/trime/AiClient.java
-@@ -30,9 +30,74 @@
+@@ -30,9 +30,74 @@ public class AiClient {
      private String mSystemPrompt;
      private String mPrompt;
      private String mExtraParams;
@@ -166,10 +169,11 @@ diff --git a/app/src/main/java/com/osfans/trime/AiClient.java b/app/src/main/jav
      }
  
      public void setSystemPrompt(String systemPrompt) {
-@@ -152,6 +217,108 @@
+@@ -151,6 +216,108 @@ public class AiClient {
+         return session;
      }
  
-     // =========================================================================
++    // =========================================================================
 +    //  专用 ASR 转写(/audio/transcriptions)
 +    // =========================================================================
 +
@@ -271,11 +275,10 @@ diff --git a/app/src/main/java/com/osfans/trime/AiClient.java b/app/src/main/jav
 +        return t;
 +    }
 +
-+    // =========================================================================
+     // =========================================================================
      //  网络请求底层异步封装
      // =========================================================================
- 
-@@ -452,19 +619,31 @@
+@@ -452,19 +619,31 @@ public class AiClient {
              textObj.addProperty("text", prompt != null && !prompt.isEmpty() ? prompt : "请将音频中的语音内容完整转写为文本，不要添加解释");
              contentArray.add(textObj);
  
@@ -314,9 +317,10 @@ diff --git a/app/src/main/java/com/osfans/trime/AiClient.java b/app/src/main/jav
          }
  
 diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
+index ba2e2e6..579209d 100644
 --- a/app/src/main/java/com/osfans/trime/Speech.java
 +++ b/app/src/main/java/com/osfans/trime/Speech.java
-@@ -26,8 +26,14 @@
+@@ -26,8 +26,14 @@ import android.content.SharedPreferences;
  import android.content.pm.PackageManager;
  import android.content.pm.ResolveInfo;
  import android.media.SoundPool;
@@ -331,7 +335,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
  import android.speech.RecognitionListener;
  import android.speech.RecognitionService;
  import android.speech.RecognizerIntent;
-@@ -65,8 +71,8 @@
+@@ -65,8 +71,8 @@ class Speech implements RecognitionListener, RecognizerListener {
      public static final String NAME = "NAME";
      public static final String config = "config";
  
@@ -342,7 +346,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      private AudioRecorderHelper mAudioRecorderHelper;
      private VivoRecognizer vSpeech;
      private int mSoundCancel;
-@@ -77,9 +83,13 @@
+@@ -77,9 +83,13 @@ class Speech implements RecognitionListener, RecognizerListener {
      private final Vibrator mVibrator;
      private int duration = 10;
      private SpeechRecognizer speech = null;
@@ -357,7 +361,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      private int state = STATE_CANCEL;
      public static final int STATE_DONE = -1;
      public static final int STATE_ERROR = -2;
-@@ -91,48 +101,10 @@
+@@ -91,48 +101,10 @@ class Speech implements RecognitionListener, RecognizerListener {
  
      public Speech(TrimeService context) {
          this.context = context;
@@ -406,7 +410,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
          mSoundPool = new SoundPool(4, STREAM_MUSIC, 0);
          mSoundCancel = mSoundPool.load(context, R.raw.speech_recognition_cancel, 1);
          mSoundError = mSoundPool.load(context, R.raw.speech_recognition_error, 1);
-@@ -140,8 +112,109 @@
+@@ -140,8 +112,109 @@ class Speech implements RecognitionListener, RecognizerListener {
          mSoundSuccess = mSoundPool.load(context, R.raw.speech_recognition_success, 1);
          mSoundEnd = mSoundPool.load(context, R.raw.speech_speech_end, 1);
  
@@ -516,7 +520,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
  
      private HashMap<String, ComponentName> getService(Context context) {
          HashMap<String, ComponentName> appMap = new HashMap<>();
-@@ -166,7 +239,15 @@
+@@ -166,7 +239,15 @@ class Speech implements RecognitionListener, RecognizerListener {
      }
  
      private void playSound(int id) {
@@ -533,7 +537,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
          vibrate();
      }
  
-@@ -181,10 +262,81 @@
+@@ -181,10 +262,81 @@ class Speech implements RecognitionListener, RecognizerListener {
          Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
      }
  
@@ -617,7 +621,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
              playSound(mSoundError);
              return;
          }
-@@ -214,9 +366,18 @@
+@@ -214,9 +366,18 @@ class Speech implements RecognitionListener, RecognizerListener {
          } else if (speech != null) {
              recognizerIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
              recognizerIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
@@ -638,7 +642,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
              //recognizerIntent.putExtra(RecognizerIntent.EXTRA_PROMPT, "開始語音");
              speech.startListening(recognizerIntent);
              state = STATE_START;
-@@ -241,32 +402,17 @@
+@@ -241,32 +402,17 @@ class Speech implements RecognitionListener, RecognizerListener {
              state = STATE_END;
              playSound(mSoundEnd);
              byte[] bs = mAudioRecorderHelper.stopRecord();
@@ -675,7 +679,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
                  }
  
                  @Override
-@@ -274,8 +420,17 @@
+@@ -274,8 +420,17 @@ class Speech implements RecognitionListener, RecognizerListener {
                      Log.w(TAG, "onFailure: " + e.getMessage());
                      state = STATE_ERROR;
                      playSound(mSoundError);
@@ -694,7 +698,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
              return;
          }
          if (vSpeech != null)
-@@ -285,24 +440,34 @@
+@@ -285,24 +440,34 @@ class Speech implements RecognitionListener, RecognizerListener {
      }
  
      public void destroy() {
@@ -743,7 +747,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      }
  
      @Override
-@@ -312,20 +477,35 @@
+@@ -312,20 +477,35 @@ class Speech implements RecognitionListener, RecognizerListener {
  
      @Override
      public void onEndOfSpeech() {
@@ -788,7 +792,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      }
  
      @Override
-@@ -340,44 +520,39 @@
+@@ -340,44 +520,39 @@ class Speech implements RecognitionListener, RecognizerListener {
  
      @Override
      public void onReadyForSpeech(Bundle arg0) {
@@ -861,7 +865,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
          }
      }
  
-@@ -430,11 +605,7 @@
+@@ -430,11 +605,7 @@ class Speech implements RecognitionListener, RecognizerListener {
  
      @Override
      public void onReady() {
@@ -874,7 +878,7 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      }
  
      @Override
-@@ -449,37 +620,29 @@
+@@ -449,37 +620,29 @@ class Speech implements RecognitionListener, RecognizerListener {
  
      @Override
      public void onResult(String result) {
@@ -932,9 +936,10 @@ diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/
      }
  }
 diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
+index ba0eb0e..c631abf 100644
 --- a/app/src/main/java/com/osfans/trime/TrimeService.java
 +++ b/app/src/main/java/com/osfans/trime/TrimeService.java
-@@ -62,6 +62,7 @@
+@@ -64,6 +64,7 @@ import com.osfans.trime.enums.InlineModeType;
  import com.osfans.trime.enums.WindowsPositionType;
  import com.osfans.trime.keyboard.FloatKeyboard;
  import com.osfans.trime.keyboard.ModifierState;
@@ -942,7 +947,7 @@ diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main
  import com.osfans.trime.theme.ThemeManager;
  import com.osfans.trime.util.Function;
  import com.osfans.trime.util.HttpUtil;
-@@ -131,6 +132,8 @@
+@@ -162,6 +163,8 @@ public class TrimeService extends InputMethodService {
      @Override
      public void onCreate() {
          super.onCreate();
@@ -951,31 +956,21 @@ diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main
          CandidatesManager.initStroke(this);
          sInstance = this;
          ThemeManager.setTheme(Config.getTheme());
-@@ -201,6 +204,10 @@
-     public void onDestroy() {
-         unregisterClipEvents();
+@@ -232,6 +235,10 @@ public class TrimeService extends InputMethodService {
+         Rime.unregisterRimeMessageHandler(mMessageHandler);
+         if (mRootInputView != null) mRootInputView.dispose();
          mHandler.removeCallbacksAndMessages(null);
 +        if (mSpeech != null) {
 +            mSpeech.destroy();
 +            mSpeech = null;
 +        }
-         sInstance = null;
-         Rime.unregisterRimeMessageHandler(mMessageHandler);
-         mRime.finalize();
-@@ -219,7 +226,8 @@
-         String soft_cursor_key = "soft_cursor";
-         Rime.setRimeOption(soft_cursor_key, true); //軟光標
-         ThemeManager.callFunction("onWindowShown");
--        mSpeech = new Speech(this);
-+        // 语音对象改为按需创建(见 getSpeech):构造里要加载 5 个音效、初始化识别引擎,
-+        // 每次弹键盘都做一遍会明显掉帧,而绝大多数时候用户根本不按语音键。
-     }
- 
-     @Override
-@@ -243,9 +251,12 @@
-         }
+         unregisterClipEvents();
+         if (sInstance == this) sInstance = null;
+         try {
+@@ -319,9 +326,12 @@ public class TrimeService extends InputMethodService {
          super.onWindowHidden();
-         ThemeManager.callFunction("onWindowHidden");
+         if (mSoftWindowActive) ThemeManager.callFunction("onWindowHidden");
+         mSoftWindowActive = false;
 +        // 只停止识别,不销毁:destroy() 会 release SoundPool 并解绑识别服务,
 +        // 而识别结果往往在窗口隐藏之后才回来 —— 结果是语音丢字,
 +        // 且 SoundPool 的 native 回调会打印 "no weak ref, object released"。
@@ -986,18 +981,8 @@ diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main
 +            mSpeech.cancelSilently();
      }
  
-     @Override
-@@ -545,8 +556,7 @@
-                     if (s != null) commitText(s);
-                     break;
-                 case KeyEvent.KEYCODE_VOICE_ASSIST: //語音輸入
--                    if (mSpeech != null)
--                        mSpeech.start();
-+                    getSpeech().start();
-                     break;
-                 case KeyEvent.KEYCODE_SETTINGS:
-                     switch (event.getOption()) {
-@@ -602,7 +612,29 @@
+     private void clearInputComposition() {
+@@ -935,7 +945,29 @@ public class TrimeService extends InputMethodService {
          }
      }
  
@@ -1024,13 +1009,14 @@ diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main
 +        // 注意:debug 包里这行日志会取 mSpeech.getState(),mSpeech 可能还没创建(懒加载)
 +        // 或已随窗口隐藏被销毁,不判空会直接空指针 → 输入法被打断,表现为打字卡顿/闪断
 +        if (mSpeech == null) return;
-         if (BuildConfig.DEBUG)
+         if (BuildConfig.DEBUG && mSpeech != null)
              android.util.Log.i(TAG, "onUp: " + keyCode + ":" + mSpeech.getState());
          if (mSpeech != null) {
 diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+index fdf2668..a18cfb0 100644
 --- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
 +++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
-@@ -7,86 +7,169 @@
+@@ -7,86 +7,169 @@ package com.osfans.trime.dialog;
  
  
  import android.app.AlertDialog;
@@ -1126,9 +1112,8 @@ diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/a
              }
 +            labels.add(label);
 +            values.add(e[0] + "/" + e[1] + "/" + e[2]);
-         }
- 
--        mDig=new AlertDialog.Builder(context)
++        }
++
 +        String name = Function.getPref(context).getString("recognition_service", "vivo");
 +        int idx = values.indexOf(name);
 +        if (idx < 0 && !TextUtils.isEmpty(name)) {
@@ -1136,12 +1121,13 @@ diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/a
 +            labels.add(name + "（当前设置）");
 +            values.add(name);
 +            idx = values.size() - 1;
-+        }
+         }
 +        if (idx < 0) idx = 0;
 +
 +        final String[] mValues = values.toArray(new String[0]);
 +        final String[] mEngines = labels.toArray(new String[0]);
-+
+ 
+-        mDig=new AlertDialog.Builder(context)
 +        mDig = new AlertDialog.Builder(context)
                  .setTitle("语音识别引擎")
                  .setSingleChoiceItems(mEngines, idx, new DialogInterface.OnClickListener() {
@@ -1241,9 +1227,10 @@ diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/a
  
      public void show() {
 diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+index 8008d13..0053609 100644
 --- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
 +++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-@@ -59,6 +59,7 @@
+@@ -59,6 +59,7 @@ public class ThemeManager {
      private static InlineModeType mInlineModeType = null;
      private static AiClient mAiClient;
      private static AiClient mAsrClient;
@@ -1251,7 +1238,7 @@ diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/sr
  
      public static ResourceFinder getFinder() {
          return mResourceFinder;
-@@ -165,6 +166,7 @@
+@@ -165,6 +166,7 @@ public class ThemeManager {
          Key.presetKeys = getPresetKeys();
          loadAiClient();
          loadAsrClient();
@@ -1259,7 +1246,7 @@ diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/sr
          //Style candidate = getStyle().getStyle("candidate");
          //Rime.setRimeOption("_hide_candidate",!candidate.get("show").optboolean(true));
          //Style comment = getStyle().getStyle("candidate").getStyle("comment");
-@@ -397,7 +399,15 @@
+@@ -397,7 +399,15 @@ public class ThemeManager {
              return null;
          LuaValue f = mGlobals.get(s);
          if (f.isfunction()) {
@@ -1276,7 +1263,7 @@ diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/sr
          }
          return null;
      }
-@@ -433,36 +443,51 @@
+@@ -433,36 +443,51 @@ public class ThemeManager {
      }
  
      private static void loadAsrClient() {
@@ -1346,17 +1333,17 @@ diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/sr
 +        }
 +        if (mSystemPrompt.isstring() && mSystemPrompt.length() > 0) {
 +            client.setSystemPrompt(mSystemPrompt.tojstring());
-+        }
+         }
 +        if (mExtraParams.isstring()) {
 +            client.setExtraParams(mExtraParams.tojstring());
 +        } else if (mExtraParams.istable()) {
 +            client.setExtraParams(org.luaj.android.json.encode(mExtraParams));
-         }
++        }
 +        return client;
      }
  
      public static AiClient getAiClient() {
-@@ -472,4 +497,51 @@
+@@ -472,4 +497,51 @@ public class ThemeManager {
      public static AiClient getAsrClient() {
          return mAsrClient;
      }
