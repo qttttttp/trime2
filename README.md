@@ -34,17 +34,47 @@ SPDX-License-Identifier: GPL-3.0-or-later
 | 17 | `17-KeyClinitGuard.patch` | `ThemeManager.getPresetKeys()` 空表兜底，防止 Key 静态初始化崩溃 |
 | 18 | `18-RecentToolsBar.patch` | 设置页加「最近使用工具」快捷栏 |
 | 19 | `19-KeyClinitNoLua.patch` | Key 静态初始化去掉 Lua 依赖，防止启动崩溃 |
-| 20 | `20-RimeStartupStatusGuard.patch` | Rime 启动时状态发布保护 |
+| ~~20~~ | ~~`20-RimeStartupStatusGuard.patch`~~ | 已废弃：上游 `publishCurrentStatus` 改为纯 Java，补丁 3 个 hunk 全部失效，建议删除该文件 |
+| 21 | `21-LocalAsrSherpa-full.patch` | 本地语音：sherpa-onnx 运行时接入、SenseVoice 模型管理、`LocalAsrEngine` |
+| 22 | `22-SilenceVad.patch` | 静音判停：`SilenceGate` 能量 VAD、录音器静音超时、语音引擎对话框 |
 
 应用顺序：
 
 ```
-01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 → 10 → 11 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20
+01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09 → 10 → 11 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 21 → 22
 ```
 
 `gradle/wrapper/gradle-wrapper.properties`、`app/data/`、`app/libs/*.aar`、`jni/` 下的子模块源码都不在补丁里，自己按环境配。
 
 ## 功能
+
+### 本地语音识别（SenseVoice，离线）
+
+语音引擎列表里的「本地·SenseVoice int8」由 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 驱动，模型为 SenseVoiceSmall int8（中 / 英 / 日 / 韩 / 粤）。识别全程在本机完成，**音频不上传，不需要账号、API Key 或云端服务授权**。
+
+| 项目 | 说明 |
+|---|---|
+| 需要的权限 | 仅「录音」（`RECORD_AUDIO`），清单里已声明。首次启动主程序会弹窗申请一次；拒绝后需到 系统设置 → 应用 → 权限 里手动打开，否则长按语音只会提示缺权限 |
+| 不需要的权限 | 存储权限（模型在应用私有目录）、账号、网络授权 |
+| 首次准备 | 选中该引擎时自动下载模型 ZIP（约 **153 MB**，来自 GitHub Releases），解压到私有目录。国内直连失败可手动放置，见下 |
+| 联网时机 | 只有下载模型时联网。模型就绪后飞行模式也能用 |
+| 静音判停 | 默认静音 **1.5 秒**自动结束，可在语音引擎对话框标题行修改（关闭 / 1.0 / 1.5 / 2.0 / 3.0 秒），对本地与 AI 引擎生效 |
+
+手动放模型（跳过在线下载，程序会优先导入）：
+
+```
+/sdcard/Download/sherpa_models/sensevoice/            # 解压后含 model.onnx、tokens.txt
+/sdcard/Download/sherpa_models/<模型文件名>.zip        # 或者直接放原始 ZIP
+/sdcard/Android/data/com.nirenr.trime/files/sherpa_models/sensevoice/
+```
+
+Android 11+ 读取公共 `Download` 目录需要「所有文件访问」权限；放 `Android/data/com.nirenr.trime/...` 则不需要额外授权。
+
+模型与许可：
+
+- sherpa-onnx 运行时：Apache-2.0
+- SenseVoice 模型权重：FunASR Model Open Source License Agreement v1.1（仓库源码为 MIT，**权重单独授权**，商用需遵守其署名、模型命名等条款）
+- 模型不随 APK 分发，运行时从 [BiBi Keyboard 的 models release](https://github.com/BryceWG/BiBi-Keyboard/releases/tag/models) 获取；若要长期对外分发，建议自建 release 或改为随包内置，并保留上述版权与许可声明
 
 ### 内置工具
 
@@ -60,6 +90,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 ### 构建
 
 `.github/workflows/build-patched.yml` 一条链跑完：拉上游 → 应用 `patches/*.patch` → 复制 `builtin-tools` → 自检 → 签名编译 → 发布 `patched-latest`，同时归档源码快照。`patches/`、`builtin-tools/`、workflow、`README.md` 任一变更都会触发。
+
+构建期还会从 GitHub Releases 取 `sherpa-onnx-2.0.3.aar`（40 MB 以上，含校验，见 21 号补丁的 `app/build.gradle.kts`）。下载失败时可手动放到 `app/libs/sherpa-onnx-2.0.3.aar`，SHA-256 必须为 `4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50`，否则构建会主动报错。
 
 ## 复刻要点
 
