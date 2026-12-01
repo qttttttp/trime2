@@ -1,9 +1,9 @@
-diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
---- a/app/src/main/java/com/osfans/trime/TrimeService.java	2026-11-14 13:33:38.545547576 +0800
-+++ b/app/src/main/java/com/osfans/trime/TrimeService.java	2026-11-21 17:50:52.092175379 +0800
-@@ -88,6 +88,15 @@
-     private static final String TAG = "TrimeService";
-     private static TrimeService sInstance;
+diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
+--- a/app/src/main/java/com/osfans/trime/TrimeService.java
++++ b/app/src/main/java/com/osfans/trime/TrimeService.java
+@@ -91,6 +91,15 @@ public class TrimeService extends InputMethodService {
+     private static volatile TrimeService sInstance;
+     private volatile boolean mDestroyed;
  
 +    // ===== 主题工作室数据桥接：当前 RootInputView 静态快照（读真机全部 View 文本用） =====
 +    // 同进程 tools Lua 通过 ThemeDataBridge.dumpRootTexts() 读取；onCreate 里创建 root 后保存。
@@ -17,11 +17,11 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/TrimeService.jav
  
      // 成员变量 - 逻辑处理与状态
      private Rime mRime;
-@@ -139,6 +148,7 @@
+@@ -166,6 +175,7 @@ public class TrimeService extends InputMethodService {
          sInstance = this;
          ThemeManager.setTheme(Config.getTheme());
          mRootInputView = new RootInputView(this);
 +        sCurrentRootView = mRootInputView;  // 主题工作室数据桥接
+         mInputManager = (InputManager) getSystemService(INPUT_SERVICE);
+         if (mInputManager != null) mInputManager.registerInputDeviceListener(mKeyboardDevices, mHandler);
          LuaUtil.rmDir(new File(Config.getDataDir()), "LOCK");
-         mRime = new Rime(new Runnable() {
-             @Override

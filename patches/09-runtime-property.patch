@@ -1,6 +1,6 @@
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/core/RimeApi.java b/app/src/main/java/com/osfans/trime/core/RimeApi.java
---- a/app/src/main/java/com/osfans/trime/core/RimeApi.java	2026-11-03 10:28:35.000000000 +0800
-+++ b/app/src/main/java/com/osfans/trime/core/RimeApi.java	2026-11-17 02:22:48.596850818 +0800
+--- a/app/src/main/java/com/osfans/trime/core/RimeApi.java	2026-12-01 18:35:22.799705888 +0800
++++ b/app/src/main/java/com/osfans/trime/core/RimeApi.java	2026-12-01 18:35:24.668768728 +0800
 @@ -113,6 +113,19 @@
  
      boolean getRuntimeOption(String option);
@@ -22,9 +22,9 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/core/RimeApi.jav
              int startIndex,
              int limit
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
---- a/app/src/main/java/com/osfans/trime/core/Rime.java	2026-11-03 10:28:35.000000000 +0800
-+++ b/app/src/main/java/com/osfans/trime/core/Rime.java	2026-11-17 02:22:34.391907422 +0800
-@@ -429,6 +429,19 @@
+--- a/app/src/main/java/com/osfans/trime/core/Rime.java	2026-12-01 18:35:22.799705888 +0800
++++ b/app/src/main/java/com/osfans/trime/core/Rime.java	2026-12-01 18:35:24.668768728 +0800
+@@ -485,6 +485,19 @@
      }
  
      @Override
@@ -44,9 +44,9 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/core/Rime.java b
      public CandidateItem[] getCandidates(int startIndex, int limit) {
          return withRimeContext(() -> getRimeCandidates(startIndex, limit));
      }
-@@ -736,6 +749,15 @@
+@@ -836,6 +849,15 @@
  
-     public static native boolean getRimeOption(String option);
+     public static synchronized native boolean getRimeOption(String option);
  
 +    // runtime properties：字符串键值对，Java ↔ librime ↔ librime-lua 的数据通道。
 +    // Lua 侧用 context:get_property(key) / context:set_property(key, value) 读写同一份数据。
@@ -57,12 +57,12 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/core/Rime.java b
 +
 +    public static native String getRimeProperty(String prop);
 +
-     public static native SchemaItem[] getRimeSchemaList();
+     public static synchronized native SchemaItem[] getRimeSchemaList();
  
-     public static native String getCurrentRimeSchema();
+     public static synchronized native String getCurrentRimeSchema();
 diff -ruN --no-dereference a/app/src/main/jni/librime_jni/rime_jni.cc b/app/src/main/jni/librime_jni/rime_jni.cc
---- a/app/src/main/jni/librime_jni/rime_jni.cc	2026-11-03 10:28:35.000000000 +0800
-+++ b/app/src/main/jni/librime_jni/rime_jni.cc	2026-11-17 02:22:21.860957356 +0800
+--- a/app/src/main/jni/librime_jni/rime_jni.cc	2026-12-01 18:35:22.800705922 +0800
++++ b/app/src/main/jni/librime_jni/rime_jni.cc	2026-12-01 18:35:24.670768796 +0800
 @@ -94,6 +94,20 @@
      return rime->get_option(session(), key.data());
    }
