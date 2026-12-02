@@ -1,6 +1,6 @@
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
---- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-02 10:13:01.705517376 +0800
-+++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-02 10:16:44.105724941 +0800
+--- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
 @@ -113,6 +113,7 @@
  
          final String[] mValues = values.toArray(new String[0]);
@@ -131,8 +131,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInpu
      private static String silenceLabel(Context context) {
          int ms = 1500;
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/java/com/osfans/trime/InputView.java
---- a/app/src/main/java/com/osfans/trime/InputView.java	2026-12-02 10:13:01.691517175 +0800
-+++ b/app/src/main/java/com/osfans/trime/InputView.java	2026-12-02 10:15:24.076570722 +0800
+--- a/app/src/main/java/com/osfans/trime/InputView.java
++++ b/app/src/main/java/com/osfans/trime/InputView.java
 @@ -158,7 +158,27 @@
      // 主题工作室数据桥接：与视图缓存并行的 Globals 缓存，缓存命中时用它在出口同步快照
      private final Map<String, Globals> mKeyboardGlobalsCache = new HashMap<>();
@@ -169,7 +169,7 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/InputView.java b
              // 「重新应用键盘」：连视图缓存一起丢掉，让键盘脚本重跑一遍。
              // 用于设置里点「自动匹配」（偏好已清空，必须重算），
              // 以及任何要求把当前键盘完整重建的场合。
-@@ -176,12 +197,26 @@
+@@ -176,12 +197,31 @@
              if (TextUtils.isEmpty(id)) id = sLoadedKeyboard;
              if (TextUtils.isEmpty(id)) return;
              forceReload = true;
@@ -184,8 +184,13 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/InputView.java b
 +            }
 +        }
 +        if (id == null || id.equals(mCurrentSchemaId)) {
-+            // 同一个键盘重复手动选择，也要把锁定重新记上（setTheme 重建后可能丢了）
-+            if (mode == KBD_MANUAL && !TextUtils.isEmpty(id)) sLockedKeyboard = id;
++            // 同一个键盘重复手动选择：只有键盘自身 lock=true 时才继续锁定。
++            // lock=false 的键盘（符号、手写、数字等）点一次不该变成全局锁定。
++            if (mode == KBD_MANUAL && !TextUtils.isEmpty(id)) {
++                String kid = getKeyboardId(id);
++                if (isKeyboardLocked(kid)) sLockedKeyboard = kid;
++                else if (!kid.equals(sLockedKeyboard)) sLockedKeyboard = null;
++            }
 +            return;
          }
 -        if (id == null || id.equals(mCurrentSchemaId)) return;
@@ -193,13 +198,56 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/InputView.java b
          Log.w("TAG", "setKeyboard:s " + id + (forceReload ? " (reload)" : ""));
          mCurrentSchemaId = id;
          id = getKeyboardId(id);
-+        if (mode == KBD_MANUAL) sLockedKeyboard = id;
++        final boolean manual = (mode == KBD_MANUAL);
          if (forceReload) {
              // 解析后才是真正的键盘名（如 wanxiang），缓存键用的也是它
              mViewCache.remove(id);
+@@ -211,6 +251,7 @@
+                         // 存入缓存并同步快照，再显示（缓存命中分支稍后也能据此刷新）。
+                         mKeyboardGlobalsCache.put(id, globals);
+                         syncCurrentKeyboardGlobals(id, globals);
++                        if (manual) sLockedKeyboard = isKeyboardLocked(id) ? id : null;
+                         setKeyboardView(ret.touserdata(View.class));
+                         return;
+                     }
+@@ -238,6 +279,7 @@
+                 }
+                 // 主题工作室数据桥接：符号键盘提前 return，出口走不到，这里先同步快照
+                 syncCurrentKeyboardGlobals(id, globals);
++                if (manual) sLockedKeyboard = isKeyboardLocked(id) ? id : null;
+                 TrimeService.getInstance().showCustomView(symbolsView);
+                 mCurrentSchemaId = null;
+                 return;
+@@ -250,12 +292,26 @@
+             mViewCache.put(id, targetView);
+         }
+         setKeyboardView(targetView);
++        // 锁定与否只看键盘自己的 lock 属性：lock=true 才跨输入框/隐藏保持，
++        // lock=false 的手动切换只对当前这次生效，回到默认由下一个 onStartInput 决定。
++        if (manual) sLockedKeyboard = targetView.isLock() ? id : null;
+         // 主题工作室数据桥接：在唯一出口按"最终要显示的键盘"统一同步快照。
+         // 缓存命中时 targetView 来自 mViewCache，globals 从并行缓存取，快照随之刷新；
+         // 缓存未命中时 globals 是本轮新建环境。不再过滤键盘类型，工作室侧适配展示。
+         syncCurrentKeyboardGlobals(id, null);
+     }
+ 
++    /**
++     * 键盘 Lua 里的 lock 属性：true 表示这是该方案的常驻键盘，切换输入框/隐藏后仍保持。
++     * 符号键盘、自定义 View 键盘没有 KeyboardView 实例，从 Globals 快照里读。
++     */
++    private boolean isKeyboardLocked(String id) {
++        KeyboardView view = mViewCache.get(id);
++        if (view != null) return view.isLock();
++        Globals globals = mKeyboardGlobalsCache.get(id);
++        return globals != null && globals.get("lock").toboolean();
++    }
++
+     private String getKeyboardId(String id) {
+         String schemaId = Config.currentSchema();
+ 
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/RootInputView.java b/app/src/main/java/com/osfans/trime/RootInputView.java
---- a/app/src/main/java/com/osfans/trime/RootInputView.java	2026-12-01 17:21:53.000000000 +0800
-+++ b/app/src/main/java/com/osfans/trime/RootInputView.java	2026-12-02 10:15:31.923683897 +0800
+--- a/app/src/main/java/com/osfans/trime/RootInputView.java
++++ b/app/src/main/java/com/osfans/trime/RootInputView.java
 @@ -953,6 +953,10 @@
      }
  
@@ -221,8 +269,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/RootInputView.ja
              }
          });
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
---- a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java	2026-12-02 10:13:01.702517333 +0800
-+++ b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java	2026-12-02 10:16:27.499485438 +0800
+--- a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
++++ b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
 @@ -83,6 +83,29 @@
              .followRedirects(true).followSslRedirects(true).build();
      private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -333,8 +381,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/speech/LocalMode
                  String lower = e.getName().toLowerCase(Locale.ROOT);
                  String out = flatName(lower);
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
---- a/app/src/main/java/com/osfans/trime/Speech.java	2026-12-02 10:13:01.707517405 +0800
-+++ b/app/src/main/java/com/osfans/trime/Speech.java	2026-12-02 10:14:20.164648953 +0800
+--- a/app/src/main/java/com/osfans/trime/Speech.java
++++ b/app/src/main/java/com/osfans/trime/Speech.java
 @@ -102,6 +102,12 @@
      public static final int STATE_START = 3;
      public static final int STATE_CANCEL = -3;
@@ -421,8 +469,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/Speech.java b/ap
                          state = STATE_ERROR;
                          playSound(mSoundError);
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
---- a/app/src/main/java/com/osfans/trime/TrimeService.java	2026-12-02 10:13:01.687517117 +0800
-+++ b/app/src/main/java/com/osfans/trime/TrimeService.java	2026-12-02 10:15:31.923683897 +0800
+--- a/app/src/main/java/com/osfans/trime/TrimeService.java
++++ b/app/src/main/java/com/osfans/trime/TrimeService.java
 @@ -158,6 +158,11 @@
      private String mLastInputClass;
      private Globals globals;
@@ -549,8 +597,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/TrimeService.jav
  
      public void setKeyboard(View id) {
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
---- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java	2026-12-02 10:13:01.707517405 +0800
-+++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java	2026-12-02 10:14:08.710483755 +0800
+--- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
++++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
 @@ -38,15 +38,22 @@
  
      /** 说完话静音多久自动结束（毫秒）；<=0 关闭 */
