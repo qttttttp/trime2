@@ -1,37 +1,36 @@
 diff --git a/app/src/main/java/com/osfans/trime/PrefLauncher.java b/app/src/main/java/com/osfans/trime/PrefLauncher.java
-index ed678a7..0bd4c40 100644
+index 9e0d767..6b94a31 100644
 --- a/app/src/main/java/com/osfans/trime/PrefLauncher.java
 +++ b/app/src/main/java/com/osfans/trime/PrefLauncher.java
-@@ -70,6 +70,7 @@ public class PrefLauncher extends Activity {
-     private TextView statusTitle, statusDetail, statusAction;
-     private ImageView statusIcon;
-     private HomeCardView theme, palette, keyboard, group, schema;
+@@ -95,6 +95,7 @@ public class PrefLauncher extends Activity {
+     private HomeCardView keyboardCard;
+     private HomeCardView schemaGroupCard;
+     private HomeCardView schemaCard;
 +    private RecentToolsBar recentTools; // r27.46/0.9.1：最近使用工具快捷栏
-     private boolean enabled;
-     private final ThreadPoolExecutor nameWorker=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,new LinkedBlockingQueue<Runnable>());
-     private final HomeConfigNames configNames=new HomeConfigNames(PrefLauncher::nameGlobals);
-@@ -230,6 +231,9 @@ public class PrefLauncher extends Activity {
-         content=vertical(); content.setPadding(dp(16),dp(4),dp(16),dp(16));
-         scroll.addView(content,new ScrollView.LayoutParams(-1,-2)); root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-         buildStatus();
-+        // r27.68/0.9.1：最近使用工具快捷栏，移到“切换输入法”状态卡片下方（标题已移入组件内部）
-+        recentTools=new RecentToolsBar(this,a);
-+        content.addView(recentTools,new LinearLayout.LayoutParams(-1,-2));
-         boolean narrow=getResources().getConfiguration().screenWidthDp<360 || getResources().getConfiguration().fontScale>1.2f;
-         boolean compact=getResources().getConfiguration().fontScale>1.1f;
-         section("外观配置");
-@@ -353,7 +357,7 @@ public class PrefLauncher extends Activity {
+     private boolean imeEnabled;
+ 
+     // 主题、样式、键盘名称与历史方案共用一个文件读取线程。
+@@ -196,6 +197,7 @@ public class PrefLauncher extends Activity {
+         super.onResume();
+         LuaUtil.checkStorage(this);
+         refreshStatus();
++        if (recentTools != null) recentTools.refresh();
      }
-     @Override public void onConfigurationChanged(Configuration config) {super.onConfigurationChanged(config);buildHome();}
-     @Override public void onWindowFocusChanged(boolean focus) {super.onWindowFocusChanged(focus);if(focus)refreshStatus();}
--    @Override protected void onResume(){super.onResume();LuaUtil.checkStorage(this);refreshStatus();}
-+    @Override protected void onResume(){super.onResume();LuaUtil.checkStorage(this);refreshStatus();if(recentTools!=null)recentTools.refresh();}
-     @Override protected void onStart(){super.onStart();mToken=getWindow().getDecorView().getWindowToken();
-         getContentResolver().registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD),false,imeObserver);
-         getContentResolver().registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS),false,imeObserver);
+ 
+     @Override
+@@ -270,6 +272,9 @@ public class PrefLauncher extends Activity {
+         contentScroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+         root.addView(contentScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+         buildStatusCard();
++        // r27.68/0.9.1：最近使用工具快捷栏，移到“切换输入法”状态卡片下方（标题已移入组件内部）
++        recentTools = new RecentToolsBar(this, appearance);
++        content.addView(recentTools, new LinearLayout.LayoutParams(-1, -2));
+         boolean narrow = getResources().getConfiguration().screenWidthDp < 360
+                 || getResources().getConfiguration().fontScale > 1.2f;
+         boolean compact = getResources().getConfiguration().fontScale > 1.1f;
 diff --git a/app/src/main/java/com/osfans/trime/RecentToolsBar.java b/app/src/main/java/com/osfans/trime/RecentToolsBar.java
 new file mode 100644
-index 0000000..ea6e276
+index 0000000..94ca5aa
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/RecentToolsBar.java
 @@ -0,0 +1,142 @@
@@ -191,7 +190,7 @@ index abc073b..a522999 100644
          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
 diff --git a/app/src/main/java/com/osfans/trime/ToolHistory.java b/app/src/main/java/com/osfans/trime/ToolHistory.java
 new file mode 100644
-index 0000000..ac7ca4e
+index 0000000..959cecb
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/ToolHistory.java
 @@ -0,0 +1,266 @@
