@@ -1,0 +1,1286 @@
+/*
+ * SPDX-FileCopyrightText: 2015 - 2026 Rime community
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+package com.osfans.trime;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.RectF;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.inputmethod.CursorAnchorInfo;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+
+import com.osfans.trime.candidate.CandidateView;
+import com.osfans.trime.candidate.CandidatesManager;
+import com.osfans.trime.candidate.ExpandedCandidateView;
+import com.osfans.trime.core.CandidateItem;
+import com.osfans.trime.core.Rime;
+import com.osfans.trime.enums.WindowsPositionType;
+import com.osfans.trime.keyboard.ClipboardKeyboardView;
+import com.osfans.trime.keyboard.FloatKeyboard;
+import com.osfans.trime.keyboard.KeyView;
+import com.osfans.trime.keyboard.SymbolsKeyboardView;
+import com.osfans.trime.theme.Style;
+import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.util.Function;
+
+import java.util.ArrayList;
+
+public class RootInputView extends FrameLayout {
+
+    // 2. 成员变量 - UI 根布局与框架
+    private LinearLayout mRoot;
+    private LinearLayout mInputViewRoot;
+    private FrameLayout mLeftLayout;
+    private FrameLayout mRightLayout;
+    private KeyView mLeftButton;
+    private KeyView mRightButton;
+
+    // 成员变量 - 核心组件视图
+    private CandidateView mCandidateView;
+    private InputView mInputView;
+    private ExpandedCandidateView mExpandedCandidateView;
+    private SymbolsKeyboardView mSymbolsKeyboardView;
+    private Composition mPreedit;
+    private TextView mCloud;
+    private FrameLayout mCenterLayout;
+    private View mCustomView;
+    private boolean mShowExtractedCandidatesView;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final TrimeService mService;
+    private volatile boolean mDisposed;
+    private ClipboardKeyboardView mClipboardKeyboardView;
+    private VoiceIndicatorView mVoiceIndicator;
+    private int mStartIdx = 0;
+    private int mCompositionMinLength;
+    private RectF mPopupRectF = new RectF();
+    private WindowsPositionType winPos = WindowsPositionType.FIXED;
+    private int winX;
+    private int winY;
+    private int mMaxWidth;
+
+    // 实体键盘模式复用原候选栏和悬浮窗；隐藏整个虚拟键盘容器。
+    private boolean mCandidatesOnly;
+    private boolean mSoftNavigationActive;
+    private int mOriginalNavigationBarColor;
+    private FrameLayout mHardwareBar;
+    private int mSoftCandidateVisibility;
+    private int mBottomInset;
+    private boolean mCursorAnchorValid;
+    private boolean mRepositionAfterLayout;
+    private Runnable mRepositionPreedit;
+    private final int[] mScreenLocation = new int[2];
+
+    public RootInputView(@NonNull Context context) {
+        super(context);
+        mService = context instanceof TrimeService ? (TrimeService) context : TrimeService.getInstance();
+        initView(context);
+        //setFitsSystemWindows(false);
+    }
+
+    private boolean isActive() {
+        return !mDisposed && mService != null && TrimeService.getInstance() == mService;
+    }
+
+    /** 服务销毁不等同于 View 暂时离开窗口；这里只在服务真正销毁时调用。 */
+    public void dispose() {
+        updateNavigationBar(false);
+        mDisposed = true;
+        mHandler.removeCallbacksAndMessages(null);
+        if (mVoiceIndicator != null) mVoiceIndicator.hideNow();
+    }
+
+    /** 录音开始：在键盘上方浮出动态声波提示（替代开始提示音） */
+    public void showVoiceIndicator() {
+        if (!placeVoiceIndicator()) return;
+        // 新一轮录音开始：先撤掉上一条消息的自动隐藏任务，否则它会在几秒后
+        // 把这一轮正在用的胶囊收掉
+        if (mHandler != null) mHandler.removeCallbacks(mVoiceMsgHide);
+        mVoiceIndicator.show();
+    }
+
+    /** 把浮动提示摆到键盘中部上方；返回 false 表示当前没有可用的 View */
+    private boolean placeVoiceIndicator() {
+        if (mVoiceIndicator == null || mDisposed) return false;
+        int kb = mInputView != null ? mInputView.getHeight() : 0;
+        if (kb <= 0) kb = ThemeManager.getKeyboardHeight();
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) mVoiceIndicator.getLayoutParams();
+        // 放在键盘中下部：录音时不会挡住最常用的中间一排，又足够醒目
+        int target = Math.max(ThemeManager.dp2px(30), (int) (kb * 0.72f));
+        if (lp != null && lp.bottomMargin != target) {
+            lp.bottomMargin = target;
+            mVoiceIndicator.setLayoutParams(lp);
+        }
+        return true;
+    }
+
+    /** 录音结束：淡出提示 */
+    public void hideVoiceIndicator() {
+        if (mHandler != null) mHandler.removeCallbacks(mVoiceMsgHide);
+        if (mVoiceIndicator != null) mVoiceIndicator.hideNow();
+    }
+
+    /**
+     * 在浮动胶囊里显示一条提示（错误 / 失败 / 取消），替代 Toast。
+     * 显示几秒后自动淡出；期间录音状态不会把它冲掉。
+     *
+     * @return false 表示当前没有可用的浮动窗口（调用方自行兜底）
+     */
+    public boolean showVoiceMessage(String msg, boolean error) {
+        if (msg == null || !placeVoiceIndicator()) return false;
+        mVoiceIndicator.showMessage(msg.replace('\n', ' '), error);
+        if (mHandler != null) {
+            mHandler.removeCallbacks(mVoiceMsgHide);
+            // 字数多的多留一会儿，够看清
+            long delay = Math.min(5000L, 2200L + msg.length() * 110L);
+            mHandler.postDelayed(mVoiceMsgHide, delay);
+        }
+        return true;
+    }
+
+    private final Runnable mVoiceMsgHide = () -> {
+        if (mVoiceIndicator != null && !mDisposed) mVoiceIndicator.hideNow();
+    };
+
+    /** 录音中的实时状态：按住标记 + 静音倒计时（由 TrimeService 转来，主线程调用） */
+    public void updateVoiceStatus(boolean holding, boolean started, int remainMs) {
+        if (mVoiceIndicator != null) mVoiceIndicator.setStatus(holding, started, remainMs);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        try {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        } catch (Exception e) {
+            e.printStackTrace();
+            //setMeasuredDimension(TrimeService.getInstance().getWidth(),TrimeService.getInstance().getHeight());
+        }
+    }
+
+    @SuppressLint({"ClickableViewAccessibility", "AppCompatCustomView"})
+    private void initView(@NonNull Context context) {
+        if (!isActive()) return;
+        boolean candidatesOnly = mCandidatesOnly;
+        mCandidatesOnly = false;
+        mHardwareBar = null;
+        mMaxWidth = mService.getMaxWidth();
+        boolean floatMode = Config.isFloatMode();
+        setClipChildren(false);
+        setClipToPadding(false);
+        mHasComposition = ThemeManager.getStyle().hasKey("composition");
+        mCompositionMinLength = ThemeManager.getStyle().getStyle("composition").getInt("min_length");
+
+        mShowExtractedCandidatesView = false;
+        mExpandedCandidateView = null;
+        mClipboardKeyboardView = null;
+        mCustomView = null;
+        mSymbolsKeyboardView = null;
+        TrimeService trime = mService;
+
+        mRoot = new LinearLayout(context);
+
+        mRoot.setClipChildren(false);
+        mRoot.setClipToPadding(false);
+        mRoot.setOrientation(LinearLayout.HORIZONTAL);
+        if (Config.isSmallMode()) {
+            mLeftLayout = new FrameLayout(context);
+            mLeftLayout.setVisibility(View.GONE);
+            mRightLayout = new FrameLayout(context);
+            mRightLayout.setVisibility(View.GONE);
+
+            mLeftButton = new KeyView(context, ThemeManager.getStyle().getStyle("toolbar").getKeyStyle());
+            mLeftButton.setText("◀");
+            mLeftButton.setContentDescription("显示在左侧");
+            mLeftLayout.addView(mLeftButton, new FrameLayout.LayoutParams(ThemeManager.getCandidateHeight(), ThemeManager.getCandidateHeight(), Gravity.CENTER | Gravity.RIGHT));
+            mLeftButton.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    mLeftLayout.setVisibility(GONE);
+                    mRightLayout.setVisibility(VISIBLE);
+                    Config.setSmallModeGravity(Gravity.LEFT);
+                }
+            });
+            mLeftButton.setOnLongClickListener(new OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    setSelected(true);
+                    return true;
+                }
+            });
+            mLeftButton.setOnTouchListener(new OnTouchListener() {
+                private float mWidth;
+                private int mLastW;
+                private float mLastX;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            mLastX = event.getRawX();
+                            mLastW = mCenterLayout.getWidth();
+                            break;
+                        case MotionEvent.ACTION_MOVE:
+                            if (isSelected()) {
+                                float x = event.getRawX();
+                                mWidth = (mLastW - (x - mLastX));
+                                mCenterLayout.setScaleX(mWidth / mLastW);
+                                mCenterLayout.setTranslationX(-(mWidth - mLastW) / 2);
+                                mLeftButton.setTranslationX(-(mWidth - mLastW));
+                            }
+                            break;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            if (isSelected()) {
+                                Config.setSmallModeWidth((int) mWidth);
+                                setSelected(false);
+                                setTheme(Config.getTheme());
+                            }
+                            break;
+                    }
+                    return false;
+                }
+            });
+
+            mRightButton = new KeyView(context, ThemeManager.getStyle().getStyle("toolbar").getKeyStyle());
+            mRightButton.setText("▶");
+            mRightButton.setContentDescription("显示在右侧");
+            mRightLayout.addView(mRightButton, new FrameLayout.LayoutParams(ThemeManager.getCandidateHeight(), ThemeManager.getCandidateHeight(), Gravity.CENTER | Gravity.LEFT));
+            mRightButton.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    mRightLayout.setVisibility(GONE);
+                    mLeftLayout.setVisibility(VISIBLE);
+                    Config.setSmallModeGravity(Gravity.RIGHT);
+                }
+            });
+
+            mRightButton.setOnLongClickListener(new OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    setSelected(true);
+                    return true;
+                }
+            });
+            mRightButton.setOnTouchListener(new OnTouchListener() {
+                private float mWidth;
+                private int mLastW;
+                private float mLastX;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            mLastX = event.getRawX();
+                            mLastW = mCenterLayout.getWidth();
+                            break;
+                        case MotionEvent.ACTION_MOVE:
+                            if (isSelected()) {
+                                float x = event.getRawX();
+                                mWidth = (mLastW + (x - mLastX));
+                                mCenterLayout.setScaleX(mWidth / mLastW);
+                                mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
+                                mRightButton.setTranslationX((mWidth - mLastW));
+                            }
+                            break;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            if (isSelected()) {
+                                Config.setSmallModeWidth((int) mWidth);
+                                setSelected(false);
+                                setTheme(Config.getTheme());
+                            }
+                            break;
+                    }
+                    return false;
+                }
+            });
+        }
+
+
+        mCenterLayout = new FrameLayout(context);
+        mCenterLayout.setClipChildren(false);
+        mCenterLayout.setClipToPadding(false);
+        if (Config.isSmallMode())
+            mRoot.addView(mLeftLayout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight(), 1));
+        mRoot.addView(mCenterLayout, new LinearLayout.LayoutParams(trime.getWidth(), ThemeManager.getContentHeight()));
+        if (Config.isSmallMode())
+            mRoot.addView(mRightLayout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight(), 1));
+
+        mInputViewRoot = new LinearLayout(context);
+        mInputViewRoot.setClipChildren(false);
+        mInputViewRoot.setClipToPadding(false);
+        mInputViewRoot.setOrientation(LinearLayout.VERTICAL);
+        mCenterLayout.addView(mInputViewRoot, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        mCandidateView = new CandidateView(context);
+        mInputView = new InputView(context);
+        mInputViewRoot.addView(mCandidateView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getCandidateHeight()));
+        mInputViewRoot.addView(mInputView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getKeyboardHeight()));
+        Style color = ThemeManager.getStyle();
+        mRoot.setBackground(color.getBackground(0xffdddddd));
+
+        class PositionedComposition extends Composition {
+            PositionedComposition(Context context) {
+                super(context);
+            }
+            private int candSpacing = 0;
+            private int[] mParentLocation = new int[2];
+
+            @Override
+            protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+                super.onSizeChanged(w, h, oldw, oldh);
+                reposition();
+            }
+
+            void reposition() {
+                if (mPreedit != this || isSelected() || getVisibility() != VISIBLE) return;
+                if (mCandidatesOnly) {
+                    positionHardwarePreedit();
+                } else if (winPos != WindowsPositionType.FIXED) {
+                    run();
+                } else if (floatMode) {
+                    float targetY = mRoot.getY() - mPreedit.getHeight();
+                    mPreedit.setTranslationY(targetY);
+                    mPreedit.setTranslationX(mRoot.getX() + mCenterLayout.getX());
+                } else {
+                    float targetY = mRoot.getTop() - mPreedit.getHeight();
+                    mPreedit.setTranslationY(targetY);
+                    mPreedit.setTranslationX(mCenterLayout.getX());
+                }
+            }
+
+            public void run() {
+                int x = 0, y = 0;
+                mCandidateView.getLocationOnScreen(mParentLocation);
+                if (isWinFixed()/* || !cursorUpdated*/) {
+                    //setCandidatesViewShown(true);
+                    switch (winPos) {
+                        case TOP_RIGHT:
+                            x = mRoot.getWidth() - mPreedit.getWidth();
+                            y = candSpacing;
+                            break;
+                        case TOP_LEFT:
+                            x = mParentLocation[0];
+                            y = candSpacing;
+                            break;
+                        case BOTTOM_RIGHT:
+                            if (floatMode)
+                                x = mCenterLayout.getWidth() - mPreedit.getWidth() + (int) mRoot.getX() + (int) mCenterLayout.getX();
+                            else
+                                x = mCenterLayout.getWidth() - mPreedit.getWidth() + (int) mCenterLayout.getX();
+                            y = mParentLocation[1] - mPreedit.getHeight() - candSpacing;
+                            break;
+                        case DRAG:
+                            x = winX;
+                            y = winY;
+                            break;
+                        case FIXED:
+                        case BOTTOM_LEFT:
+                        default:
+                            if (floatMode)
+                                x = (int) mRoot.getX();
+                            else
+                                x = (int) mCenterLayout.getX();
+                            y = mParentLocation[1] - mPreedit.getHeight() - candSpacing;
+                            break;
+                    }
+                } else {
+                    x = (int) mPopupRectF.left;
+                    if (winPos == WindowsPositionType.RIGHT
+                            || winPos == WindowsPositionType.RIGHT_UP) {
+                        x = (int) mPopupRectF.right;
+                    }
+                    y = (int) mPopupRectF.bottom + candSpacing;
+                    if (winPos == WindowsPositionType.LEFT_UP
+                            || winPos == WindowsPositionType.RIGHT_UP) {
+                        y =
+                                (int) mPopupRectF.top
+                                        - mPreedit.getHeight()
+                                        - candSpacing;
+                    }
+                }
+                if (x > mMaxWidth - mPreedit.getWidth()) {
+                    x = mMaxWidth - mPreedit.getWidth();
+                }
+                if (x < 0) x = 0;
+                if (y < 0) y = 0;
+                if (y > mParentLocation[1] - mPreedit.getHeight() - candSpacing) { //candSpacing爲負時，可覆蓋部分鍵盤
+                    y = mParentLocation[1] - mPreedit.getHeight() - candSpacing;
+                }
+                mPreedit.setTranslationY(y);
+                mPreedit.setTranslationX(x);
+            }
+        }
+        PositionedComposition composition = new PositionedComposition(context);
+        mPreedit = composition;
+        mRepositionPreedit = composition::reposition;
+        winPos = mPreedit.getWindowsPosition();
+        Style preeditColor = ThemeManager.getStyle().getStyle("preedit");
+        mPreedit.setTextColor(preeditColor.getTextColor(0xffaaaaaa));
+        mPreedit.setBackground(preeditColor.getBackground(0xff888888));
+        mPreedit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, preeditColor.getTextSize(18));
+        int pd = ThemeManager.dp2px(4);
+        mPreedit.setPadding(pd, pd, pd, pd);
+        mPreedit.setVisibility(View.INVISIBLE);
+        //mPreedit.setText(" ");
+
+        mCloud = new TextView(context);
+        mCloud.setTextColor(preeditColor.getTextColor(0xffaaaaaa));
+        mCloud.setBackground(preeditColor.getBackground(0xff888888));
+        mCloud.setTextSize(TypedValue.COMPLEX_UNIT_DIP, preeditColor.getTextSize(18));
+        mCloud.setPadding(pd, pd, pd, pd);
+        mCloud.setVisibility(View.INVISIBLE);
+        mCloud.setText(" ");
+        addView(mRoot, new FrameLayout.LayoutParams(floatMode ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getHeight(), Gravity.BOTTOM));
+        addView(mPreedit, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+        addView(mCloud, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT));
+
+        // 录音浮动提示：贴在键盘区域中部，最后添加保证在最上层
+        // r27.223：宽度 92dp -> 132dp，给右侧的倒计时数字和"按住"图标腾位置
+        mVoiceIndicator = new VoiceIndicatorView(context);
+        // r27.224：宽度改 wrap_content —— 普通态 132dp，消息态按文字自适应
+        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ThemeManager.dp2px(44),
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        vlp.bottomMargin = ThemeManager.dp2px(110);
+        addView(mVoiceIndicator, vlp);
+
+        showToolbarView(true);
+
+        mRoot.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @NonNull
+            @Override
+            public WindowInsets onApplyWindowInsets(@NonNull View v, @NonNull WindowInsets insets) {
+                // 将系统栏占用的空间转化为 ListView 的 Padding
+                /*v.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom()
+                );*/
+                if (!floatMode && mRoot != null) {
+                    ViewGroup.LayoutParams lp = mRoot.getLayoutParams();
+                    lp.height = ThemeManager.getHeight() + insets.getSystemWindowInsetBottom();
+                    mRoot.setLayoutParams(lp);
+                }
+                if (mSoftNavigationActive && !mCandidatesOnly) updateNavigationBar(true);
+                return insets.consumeSystemWindowInsets();
+            }
+        });
+        mRoot.requestApplyInsets();
+        if (mSoftNavigationActive && !candidatesOnly) updateNavigationBar(true);
+        if (Config.isSmallMode()) {
+            if (Config.getSmallModeGravity() == Gravity.LEFT) {
+                mLeftLayout.setVisibility(GONE);
+                mRightLayout.setVisibility(VISIBLE);
+            } else {
+                mLeftLayout.setVisibility(VISIBLE);
+                mRightLayout.setVisibility(GONE);
+            }
+        } else {
+            if (mLeftLayout != null)
+                mLeftLayout.setVisibility(GONE);
+            if (mRightLayout != null)
+                mRightLayout.setVisibility(GONE);
+        }
+        if (floatMode) {
+            KeyView hide = mCandidateView.getToolbar().getHide();
+            hide.setOnLongClickListener(new OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    setSelected(true);
+                    if (!floatMode) {
+                        mPreedit.setVisibility(View.VISIBLE);
+                        mPreedit.setText("默认高度");
+                        mPreedit.setY(getHeight() - ThemeManager.getRawContentHeight() - mPreedit.getHeight());
+                    }
+                    return true;
+                }
+            });
+            hide.setOnTouchListener(new OnTouchListener() {
+                private float mWidth;
+                private int mLastW;
+                private int mLastH;
+                private float mX;
+                private float mY;
+                private float mLastX;
+                private float mLastY;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            mLastX = event.getRawX();
+                            mLastY = event.getRawY();
+                            mLastH = mInputView.getHeight();
+                            mLastW = mCenterLayout.getWidth();
+                            mX = mRoot.getTranslationX();
+                            mY = mRoot.getTranslationY();
+                            break;
+                        case MotionEvent.ACTION_MOVE:
+                            if (isSelected()) {
+                                if (Config.isSmallMode()) {
+                                    float y = event.getRawY();
+                                    float mHeight = (mLastH + (mLastY - y));
+                                    mInputView.setScaleY(mHeight / mLastH);
+                                    mInputView.setTranslationY((mLastH - mHeight) / 2);
+                                    mCandidateView.setTranslationY((mLastH - mHeight));
+                                    float x = event.getRawX();
+                                    mWidth = (mLastW + (x - mLastX));
+                                    mCenterLayout.setScaleX(mWidth / mLastW);
+                                    mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
+                                    mRightButton.setTranslationX((mWidth - mLastW));
+                                } else {
+                                    mRoot.setTranslationX(mX + event.getRawX() - mLastX);
+                                    mRoot.setTranslationY(mY + event.getRawY() - mLastY);
+                                }
+                            }
+                            break;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            if (isSelected()) {
+                                if (Config.isSmallMode()) {
+                                    Config.setKeyboardHeightScale(mInputView.getScaleY());
+                                    Config.setSmallModeWidth((int) mWidth);
+                                } else {
+                                    Config.setFloatModeX((int) mRoot.getTranslationX());
+                                    Config.setFloatModeY((int) mRoot.getTranslationY());
+                                }
+                                setSelected(false);
+                                setTheme(Config.getTheme());
+                            }
+                            break;
+                    }
+                    return false;
+                }
+            });
+            mRoot.setX(Config.getFloatModeX());
+            if (mRoot.getX() < 0) {
+                mRoot.setX(0);
+            }
+            if (mRoot.getX() + trime.getWidth() > trime.getMaxWidth()) {
+                mRoot.setX(trime.getMaxWidth() - trime.getWidth());
+            }
+
+            mRoot.setY(Config.getFloatModeY());
+            if (mRoot.getY() < ThemeManager.getHeight() - trime.getHeight() + ThemeManager.getCandidateHeight()) {
+                mRoot.setY(ThemeManager.getHeight() - trime.getHeight() + ThemeManager.getCandidateHeight());
+            }
+            if (mRoot.getY() > 0) {
+                mRoot.setY(0);
+            }
+        } else {
+            KeyView hide = mCandidateView.getToolbar().getHide();
+            hide.setOnLongClickListener(new OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    setSelected(true);
+                    if (!floatMode) {
+                        mPreedit.setVisibility(View.VISIBLE);
+                        mPreedit.setText("默认高度");
+                        mPreedit.setTranslationX(0);
+                        mPreedit.setTranslationY(0);
+                        mPreedit.setY(getHeight() - ThemeManager.getRawContentHeight() - mPreedit.getHeight());
+                    }
+                    return true;
+                }
+            });
+            hide.setOnTouchListener(new OnTouchListener() {
+                private float mLastX;
+                private float mWidth;
+                private int mLastW;
+                private int mLastH;
+                private float mLastY;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            mLastX = event.getRawX();
+                            mLastY = event.getRawY();
+                            mLastH = mInputView.getHeight();
+                            mLastW = mCenterLayout.getWidth();
+                            break;
+                        case MotionEvent.ACTION_MOVE:
+                            if (isSelected()) {
+                                float y = event.getRawY();
+                                float mHeight = (mLastH + (mLastY - y));
+                                mInputView.setScaleY(mHeight / mLastH);
+                                mInputView.setTranslationY((mLastH - mHeight) / 2);
+                                mCandidateView.setTranslationY((mLastH - mHeight));
+                                if (Config.isSmallMode()) {
+                                    float x = event.getRawX();
+                                    mWidth = (mLastW + (x - mLastX));
+                                    mCenterLayout.setScaleX(mWidth / mLastW);
+                                    mCenterLayout.setTranslationX((mWidth - mLastW) / 2);
+                                    mRightButton.setTranslationX((mWidth - mLastW));
+                                }
+                            }
+                            break;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            if (isSelected()) {
+                                if (Config.isSmallMode()) {
+                                    Config.setSmallModeWidth((int) mWidth);
+                                }
+                                Config.setKeyboardHeightScale(mInputView.getScaleY());
+                                setSelected(false);
+                                setTheme(Config.getTheme());
+                            }
+                            break;
+                    }
+                    return false;
+                }
+            });
+        }
+        if (Rime.getRimeOption("_hide_candidate"))
+            mCandidateView.setVisibility(GONE);
+        else
+            mCandidateView.setVisibility(VISIBLE);
+        Config.set_hide_comment(Rime.getRimeOption("_hide_comment"));
+        Config.set_hide_key_hint(Rime.getRimeOption("_hide_key_hint"));
+        if (candidatesOnly) setCandidatesOnly(true);
+    }
+
+    /** 仅虚拟键盘可见时使用主题导航栏色；进入候选模式时还原此前的颜色。 */
+    void updateNavigationBar(boolean softKeyboard) {
+        Window win = mService == null || mService.getWindow() == null
+                ? null : mService.getWindow().getWindow();
+        if (win == null) return;
+        if (softKeyboard && !mCandidatesOnly) {
+            if (!mSoftNavigationActive) mOriginalNavigationBarColor = win.getNavigationBarColor();
+            mSoftNavigationActive = true;
+            int color = ThemeManager.getStyle().getBackgroundColor(0);
+            if (win.getNavigationBarColor() != color) win.setNavigationBarColor(color);
+        } else if (mSoftNavigationActive) {
+            mSoftNavigationActive = false;
+            if (win.getNavigationBarColor() != mOriginalNavigationBarColor)
+                win.setNavigationBarColor(mOriginalNavigationBarColor);
+        }
+    }
+
+    /** 仅移动现有候选控件，不复制 Adapter，也不修改主题的虚拟键盘尺寸。 */
+    public void setCandidatesOnly(boolean candidatesOnly) {
+        if (!isActive() || mCandidatesOnly == candidatesOnly) return;
+        // 先关闭展开面板，确保候选数据和父容器一致。
+        if (mShowExtractedCandidatesView) showExtractedCandidatesView(false);
+        if (mCandidatesOnly) showClipboardView(false);
+        if (candidatesOnly) {
+            updateNavigationBar(false);
+            showSymbolsView(false);
+            showClipboardView(false);
+            showCustomView(null);
+            mSoftCandidateVisibility = mCandidateView.getVisibility();
+            mHardwareBar = new FrameLayout(getContext());
+            mHardwareBar.setClipChildren(false);
+            mHardwareBar.setClipToPadding(false);
+            mHardwareBar.setPadding(0, 0, 0, mBottomInset);
+            // 候选栏自身已有背景，外层安全区保持透明，不给导航栏染色。
+            addView(mHardwareBar, 1, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+            mInputViewRoot.removeView(mCandidateView);
+            mHardwareBar.addView(mCandidateView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getCandidateHeight()));
+            // 即使虚拟键盘样式隐藏候选栏，实体模式仍需要一个可选词的入口。
+            mCandidateView.setVisibility(VISIBLE);
+            mRoot.setVisibility(GONE);
+        } else {
+            mHardwareBar.removeView(mCandidateView);
+            mInputViewRoot.addView(mCandidateView, 0, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getCandidateHeight()));
+            removeView(mHardwareBar);
+            mHardwareBar = null;
+            mCandidateView.setVisibility(mSoftCandidateVisibility);
+            mRoot.setVisibility(VISIBLE);
+        }
+        mCandidatesOnly = candidatesOnly;
+        showToolbarView(!Rime.isComposing() && !Rime.hasMenu());
+        mRepositionAfterLayout = true;
+        requestLayout();
+        requestApplyInsets();
+        if (candidatesOnly && mService.getRime() != null && mService.getRime().isReady()) {
+            setComposingText(mLastComposingText);
+            updateCandidate();
+        }
+    }
+
+    public boolean isCandidatesOnly() {
+        return mCandidatesOnly;
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        mBottomInset = insets.getSystemWindowInsetBottom();
+        if (mHardwareBar != null && mHardwareBar.getPaddingBottom() != mBottomInset)
+            mHardwareBar.setPadding(0, 0, 0, mBottomInset);
+        return super.onApplyWindowInsets(insets);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (mCandidatesOnly || mRepositionAfterLayout) {
+            if (mRepositionPreedit != null) mRepositionPreedit.run();
+            if (mCandidatesOnly) positionHardwareCloud();
+            else if (mCloud != null && mCloud.getVisibility() == VISIBLE) mCloudRunnable.run();
+            mRepositionAfterLayout = false;
+        }
+    }
+
+    private void positionHardwarePreedit() {
+        if (mHardwareBar == null || mPreedit == null || getWidth() == 0) return;
+        int maxX = Math.max(0, getWidth() - mPreedit.getWidth());
+        int maxY = Math.max(0, mHardwareBar.getTop() - mPreedit.getHeight());
+        float x = 0, y = maxY;
+        // 光标坐标由应用以屏幕坐标提供，转换为当前 IME 根布局坐标。
+        if (!isWinFixed() && mCursorAnchorValid) {
+            getLocationOnScreen(mScreenLocation);
+            x = (winPos == WindowsPositionType.RIGHT || winPos == WindowsPositionType.RIGHT_UP
+                    ? mPopupRectF.right : mPopupRectF.left) - mScreenLocation[0];
+            float above = mPopupRectF.top - mScreenLocation[1] - mPreedit.getHeight();
+            float below = mPopupRectF.bottom - mScreenLocation[1];
+            y = winPos == WindowsPositionType.LEFT_UP || winPos == WindowsPositionType.RIGHT_UP
+                    || below > maxY ? above : below;
+        } else {
+            switch (winPos) {
+                case TOP_RIGHT: x = maxX; y = 0; break;
+                case TOP_LEFT: y = 0; break;
+                case BOTTOM_RIGHT: x = maxX; break;
+                case DRAG: x = winX; y = winY; break;
+                default: break; // 光标位置不可用时，回退到候选栏上方。
+            }
+        }
+        mPreedit.setTranslationX(Math.max(0, Math.min(maxX, x)));
+        mPreedit.setTranslationY(Math.max(0, Math.min(maxY, y)));
+    }
+
+    private void positionHardwareCloud() {
+        if (mHardwareBar == null || mCloud == null || mCloud.getVisibility() != VISIBLE) return;
+        mCloud.setTranslationX(0);
+        mCloud.setTranslationY(Math.max(0, mHardwareBar.getTop() - mCloud.getHeight()));
+    }
+
+    public void resetCursorAnchor() {
+        mCursorAnchorValid = false;
+        mPopupRectF.setEmpty();
+    }
+
+    /** 切换编辑目标或隐藏窗口时，清理旧的候选显示任务。 */
+    public void clearHardwarePreedit() {
+        if (!isActive() || !mCandidatesOnly) return;
+        mHandler.removeCallbacks(mComposingRunnable);
+        mHandler.removeCallbacks(mUpdateCandidateRunnable);
+        mHandler.removeCallbacks(mFilterCandidateRunnable);
+        mHandler.removeCallbacks(mCloudRunnable);
+        mLastComposingText = "";
+        mLastCloudText = "";
+        mStartIdx = 0;
+        mPreedit.setVisibility(INVISIBLE);
+        mCloud.setVisibility(INVISIBLE);
+        showClipboardView(false);
+        if (mShowExtractedCandidatesView) {
+            mExpandedCandidateView.setData(new ArrayList<>());
+            showExtractedCandidatesView(false);
+        }
+        mCandidateView.setData(new ArrayList<>());
+        resetCursorAnchor();
+    }
+
+    public View getRoot() {
+        return mCandidatesOnly ? mHardwareBar : mRoot;
+    }
+
+    public View getPreedit() {
+        return mPreedit;
+    }
+
+    public TextView getCloud() {
+        return mCloud;
+    }
+
+    public void invalidateComposingKeys() {
+        if (!isActive()) return;
+        if (mInputView != null)
+            mInputView.invalidateComposingKeys();
+    }
+
+    public void setTheme(String theme) {
+        if (!isActive()) return;
+        removeAllViews();
+        initView(getContext());
+    }
+
+    public void setStyle(String theme) {
+        if (!isActive()) return;
+        removeAllViews();
+        initView(getContext());
+    }
+
+    public void showCustomView(View keyboardView) {
+        if (mCandidatesOnly && keyboardView != null) return;
+        if (mCustomView != null) {
+            mCenterLayout.removeView(mCustomView);
+        }
+        mCustomView = keyboardView;
+        if (keyboardView == null) {
+            mInputViewRoot.setVisibility(View.VISIBLE);
+            return;
+        }
+        mCenterLayout.addView(mCustomView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        mInputViewRoot.setVisibility(View.GONE);
+    }
+
+    public void showExtractedCandidatesView(boolean b) {
+        showCustomView(null);
+        // 已收起时不要再次用旧的展开候选数据覆盖当前横向候选栏。
+        if (!b && !mShowExtractedCandidatesView) return;
+        if (mExpandedCandidateView == null) {
+            if (!b)
+                return;
+            mExpandedCandidateView = new ExpandedCandidateView(getContext());
+            mExpandedCandidateView.setVisibility(View.GONE);
+            mCenterLayout.addView(mExpandedCandidateView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        mExpandedCandidateView.setVisibility(b ? View.VISIBLE : View.GONE);
+        mInputViewRoot.setVisibility(!b ? View.VISIBLE : View.GONE);
+        mShowExtractedCandidatesView = b;
+        if (b) {
+            mExpandedCandidateView.setData(mCandidateView.getData());
+            mExpandedCandidateView.setIdx(mCandidateView.getIdx());
+        } else {
+            if (mExpandedCandidateView != null) {
+                mCandidateView.setData(mExpandedCandidateView.getData());
+                mCandidateView.setIdx(mExpandedCandidateView.getIdx());
+            }
+        }
+        if (mCandidatesOnly) {
+            // 用户仍可点击“更多候选”，但展开面板不会唤出虚拟键盘。
+            if (b && mExpandedCandidateView.getParent() != mHardwareBar) {
+                mCenterLayout.removeView(mExpandedCandidateView);
+                mHardwareBar.addView(mExpandedCandidateView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight()));
+            } else if (!b && mExpandedCandidateView.getParent() == mHardwareBar) {
+                mHardwareBar.removeView(mExpandedCandidateView);
+                mCenterLayout.addView(mExpandedCandidateView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            mCandidateView.setVisibility(b ? GONE : VISIBLE);
+        }
+    }
+
+    public void showSymbolsView(boolean b) {
+        if (mCandidatesOnly && b) return;
+        showCustomView(null);
+        if (mSymbolsKeyboardView == null) {
+            if (!b)
+                return;
+            mSymbolsKeyboardView = new SymbolsKeyboardView(getContext());
+            mSymbolsKeyboardView.setVisibility(View.GONE);
+            mCenterLayout.addView(mSymbolsKeyboardView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        mInputViewRoot.setVisibility(!b ? View.VISIBLE : View.GONE);
+        mSymbolsKeyboardView.setVisibility(b ? View.VISIBLE : View.GONE);
+    }
+
+    private final Runnable mUpdateCandidateRunnable = () -> {
+        if (!isActive()) return;
+        if (mShowExtractedCandidatesView) mExpandedCandidateView.show();
+        else mCandidateView.show(mStartIdx);
+    };
+
+    public void updateCandidate() {
+        if (!isActive()) return;
+        // 必须有延迟（如 10-20ms），才能在 Handler 队列中起到去重效果
+        mHandler.removeCallbacks(mUpdateCandidateRunnable);
+        mHandler.postDelayed(mUpdateCandidateRunnable, 10);
+    }
+
+    private final Runnable mFilterCandidateRunnable = () -> {
+        if (!isActive()) return;
+        if (mShowExtractedCandidatesView) mExpandedCandidateView.update();
+        else mCandidateView.update();
+    };
+
+    public void filterCandidate() {
+        if (!isActive()) return;
+        // 必须有延迟（如 10-20ms），才能在 Handler 队列中起到去重效果
+        mHandler.removeCallbacks(mFilterCandidateRunnable);
+        mHandler.postDelayed(mFilterCandidateRunnable, 10);
+    }
+
+    // 1. 定义一个成员变量保存上一次的内容，用于比对去重
+    private String mLastComposingText = "";
+
+    private boolean mHasComposition;
+    // 2. 复用 Runnable，避免频繁 GC 产生内存抖动
+    private final Runnable mComposingRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isActive()) return;
+            String s = mLastComposingText;
+
+            if (TextUtils.isEmpty(s)) {
+                mPreedit.setVisibility(View.INVISIBLE);
+            } else {
+                mPreedit.setVisibility(View.VISIBLE);
+
+                // 核心优化：使用 setTranslationY 代替 LayoutParams
+                // 这只会触发重绘（Repaint），不会触发重布局（Relayout），性能提升巨大
+                 /*if(floatMode) {
+                    float targetY = mRoot.getY() - mPreedit.getHeight();
+                    mPreedit.setTranslationY(targetY);
+                    mPreedit.setTranslationX(mRoot.getX());
+                } else {
+                     float targetY = mRoot.getTop() - mPreedit.getHeight();
+                     mPreedit.setTranslationY(targetY);
+                     mPreedit.setTranslationX(mCenterLayout.getX());
+                 }*/
+            }
+            mStartIdx = 0;
+            if (mHasComposition)
+                mStartIdx = mPreedit.setWindow(mCompositionMinLength);
+            else
+                mPreedit.setText(s);
+        }
+    };
+
+    public void setComposingText(String s) {
+        if (!isActive()) return;
+        // 3. 在非 UI 线程预判：如果内容没变，直接拦截，不向主线程发消息
+        if (s == null) s = "";
+        //if (s.equals(mLastComposingText)) return;
+
+        mLastComposingText = s;
+
+        // 4. 防抖处理：移除旧任务，确保主线程只处理最后一次更新
+        mHandler.removeCallbacks(mComposingRunnable);
+        mHandler.post(mComposingRunnable);
+    }
+
+    // 1. 成员变量复用，减少 GC 压力
+    private String mLastCloudText = "";
+
+    private final Runnable mCloudRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isActive()) return;
+            // 这里的 s 直接取最新的 mLastCloudText
+            String s = mLastCloudText;
+            mCloud.setText(s);
+
+            if (TextUtils.isEmpty(s)) {
+                mCloud.setVisibility(View.INVISIBLE);
+            } else {
+                mCloud.setVisibility(View.VISIBLE);
+
+                // 2. 性能核心：使用 TranslationY 避开 RequestLayout
+                // 这样只会触发重绘（Invalidate），不会导致主线程计算整棵布局树
+                if (mCandidatesOnly) {
+                    positionHardwareCloud();
+                } else if (Config.isFloatMode()) {
+                    float targetY = mRoot.getTop() - mRoot.getY() - mCloud.getHeight();
+                    mCloud.setTranslationY(targetY);
+                    mCloud.setTranslationX(-(mService.getMaxWidth() - mRoot.getX() - mRoot.getWidth()));
+                } else {
+                    float targetY = mRoot.getTop() - mCloud.getHeight();
+                    mCloud.setTranslationY(targetY);
+                    mCloud.setTranslationX(-(mService.getMaxWidth() - mCenterLayout.getX() - mCenterLayout.getWidth()));
+                }
+            }
+        }
+    };
+
+    public void setCloudText(String s) {
+        if (!isActive()) return;
+        // 3. 内容一致性拦截
+        if (s == null) s = "";
+        if (s.equals(mLastCloudText)) return;
+
+        mLastCloudText = s;
+
+        // 4. 防抖：撤回尚未执行的任务，确保消息队列始终只有一个最新任务
+        mHandler.removeCallbacks(mCloudRunnable);
+        mHandler.post(mCloudRunnable);
+    }
+
+    public void setKeyboard(String id) {
+        setKeyboard(id, InputView.KBD_MANUAL);
+    }
+
+    public void setKeyboard(String id, int mode) {
+        if (!isActive()) return;
+        mHandler.post(() -> {
+            if (!isActive()) return;
+            if (mCustomView != null) {
+                mCenterLayout.removeView(mCustomView);
+                mCustomView = null;
+            }
+            switch (id) {
+                //case "symbols_ext":
+                //    showSymbolsView(true);
+                //    return;
+                case "candidate":
+                    showExtractedCandidatesView(true);
+                    return;
+                case "clipboard":
+                    showClipboardView(true);
+                    return;
+                case "phrase":
+                    showClipboardView(true);
+                    mClipboardKeyboardView.showPhrase();
+                    return;
+                default:
+                    showSymbolsView(false);
+                    mInputView.setKeyboard(id, mode);
+                    return;
+            }
+        });
+    }
+
+    public boolean isShifted() {
+        return mInputView.isShifted();
+    }
+
+    public void setShifted(boolean shifted) {
+        mInputView.setShifted(shifted);
+    }
+
+    public void invalidateAllKeys() {
+        if (!isActive()) return;
+        Config.set_hide_comment(Rime.getRimeOption("_hide_comment"));
+        Config.set_hide_key_hint(Rime.getRimeOption("_hide_key_hint"));
+        if (mInputView != null) mInputView.invalidateAllKeys();
+        if (mCandidateView != null) {
+            boolean _hide_candidate = Rime.getRimeOption("_hide_candidate");
+            int visibility = _hide_candidate ? GONE : VISIBLE;
+            int previous = mCandidatesOnly ? mSoftCandidateVisibility : mCandidateView.getVisibility();
+            // 实体键盘模式下只记录软键盘的可见性，不能隐藏独立工具栏或候选栏。
+            if (visibility != previous) {
+                ViewGroup.LayoutParams lp = mRoot.getLayoutParams();
+                lp.height += _hide_candidate ? -ThemeManager.getCandidateHeight() : ThemeManager.getCandidateHeight();
+                if (mCandidatesOnly) mSoftCandidateVisibility = visibility;
+                else mCandidateView.setVisibility(visibility);
+                mRoot.setLayoutParams(lp);
+            }
+            mCandidateView.invalidateAllKeys();
+            mRoot.requestApplyInsets();
+        }
+    }
+
+    public static int getNavigationBarHeight(View view) {
+        // 获取当前 View 挂载窗口的 Insets
+        WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(view);
+        if (insets != null) {
+            // 直接读取底部导航栏高度 (px)
+            return insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+        }
+        return 0;
+    }
+
+    public void showClipboardView(boolean b) {
+        if (mCandidatesOnly) {
+            showHardwareClipboard(b);
+            return;
+        }
+        showCustomView(null);
+        if (mClipboardKeyboardView == null) {
+            if (!b)
+                return;
+            mClipboardKeyboardView = new ClipboardKeyboardView(getContext());
+            mClipboardKeyboardView.setVisibility(View.GONE);
+            mCenterLayout.addView(mClipboardKeyboardView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        mClipboardKeyboardView.setVisibility(b ? View.VISIBLE : View.GONE);
+        mInputViewRoot.setVisibility(!b ? View.VISIBLE : View.GONE);
+        if (!b)
+            return;
+        mClipboardKeyboardView.show();
+
+    }
+
+    /** 实体模式直接复用剪贴板面板，不必弹出完整虚拟键盘。 */
+    private void showHardwareClipboard(boolean show) {
+        if (show) {
+            if (mShowExtractedCandidatesView) showExtractedCandidatesView(false);
+            if (mClipboardKeyboardView == null) mClipboardKeyboardView = new ClipboardKeyboardView(getContext());
+            if (mClipboardKeyboardView.getParent() != mHardwareBar) {
+                ViewParent parent = mClipboardKeyboardView.getParent();
+                if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(mClipboardKeyboardView);
+                mHardwareBar.addView(mClipboardKeyboardView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getContentHeight()));
+            }
+            mClipboardKeyboardView.setVisibility(VISIBLE);
+            mCandidateView.setVisibility(GONE);
+            mClipboardKeyboardView.show();
+        } else if (mClipboardKeyboardView != null && mClipboardKeyboardView.getParent() == mHardwareBar) {
+            mHardwareBar.removeView(mClipboardKeyboardView);
+            mClipboardKeyboardView.setVisibility(GONE);
+            mCenterLayout.addView(mClipboardKeyboardView, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            mCandidateView.setVisibility(VISIBLE);
+        }
+    }
+
+    public void showToolbarView(boolean b) {
+        if (!b && mCandidatesOnly) showHardwareClipboard(false);
+        if (b && mCandidatesOnly && mShowExtractedCandidatesView) {
+            mExpandedCandidateView.setData(new ArrayList<>());
+            showExtractedCandidatesView(false);
+        }
+        mCandidateView.showToolbarView(b);
+    }
+
+    public void setAsciiMode(boolean asciiMode) {
+        if (!isActive()) return;
+        mInputView.setAsciiMode(asciiMode);
+    }
+
+    public void setSchema(String id) {
+        if (!isActive()) return;
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive() || mService.getRime() == null || !mService.getRime().isReady()) return;
+                Function.saveString(getContext(), "select_schema_id", id);
+                String soft_cursor_key = "soft_cursor";
+                Rime.setRimeOption(soft_cursor_key, true); //軟光標
+                setTheme(Config.getTheme());
+                //mInputView.setKeyboard(id);
+                //mCandidateView.setSchema(id);
+            }
+        });
+    }
+
+    public boolean prevCandidate() {
+        return mCandidateView.prevCandidate();
+    }
+
+    public boolean nextCandidate() {
+        return mCandidateView.nextCandidate();
+    }
+
+    public void setCandidates(final ArrayList<CandidateItem> items) {
+        if (!isActive()) return;
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive()) return;
+                mCandidateView.setData(items);
+                showToolbarView(items.isEmpty() && !Rime.isComposing() && !Rime.hasMenu());
+            }
+        });
+    }
+
+    public void setSmallMode(boolean value) {
+        if (!isActive()) return;
+        Config.setSmallMode(value);
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive()) return;
+                setTheme(Config.getTheme());
+            }
+        });
+    }
+
+    public void setFloatMode(boolean value) {
+        if (!isActive()) return;
+        Config.setFloatMode(value);
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive()) return;
+                setTheme(Config.getTheme());
+            }
+        });
+    }
+
+    public void setComposition(CharSequence c) {
+        if (!isActive()) return;
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive()) return;
+                mPreedit.setText(c);
+            }
+        });
+    }
+
+    public void addCompositions(ArrayList<String> list) {
+        if (!isActive()) return;
+        mHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isActive()) return;
+                mPreedit.addCompositions(list);
+            }
+        });
+    }
+
+    public InputView getInputView() {
+        return mInputView;
+    }
+
+    public CandidateView getCandidateView() {
+        return mCandidateView;
+    }
+
+
+    public void onUpdateCursorAnchorInfo(CursorAnchorInfo cursorAnchorInfo) {
+        if (!isActive() || cursorAnchorInfo == null) return;
+        int i = cursorAnchorInfo.getComposingTextStart();
+        RectF bounds = null;
+        if ((winPos == WindowsPositionType.LEFT || winPos == WindowsPositionType.LEFT_UP) && i >= 0)
+            bounds = cursorAnchorInfo.getCharacterBounds(i);
+        if (bounds != null) {
+            mPopupRectF.set(bounds);
+        } else {
+            float x = cursorAnchorInfo.getInsertionMarkerHorizontal();
+            mPopupRectF.set(x, cursorAnchorInfo.getInsertionMarkerTop(),
+                    x, cursorAnchorInfo.getInsertionMarkerBottom());
+        }
+        if (cursorAnchorInfo.getMatrix() != null)
+            cursorAnchorInfo.getMatrix().mapRect(mPopupRectF);
+        mCursorAnchorValid = finite(mPopupRectF.left) && finite(mPopupRectF.top)
+                && finite(mPopupRectF.right) && finite(mPopupRectF.bottom);
+        if (!mCursorAnchorValid) mPopupRectF.setEmpty();
+        if (mCandidatesOnly && mRepositionPreedit != null) mRepositionPreedit.run();
+    }
+
+    private static boolean finite(float value) {
+        return !Float.isNaN(value) && !Float.isInfinite(value);
+    }
+
+    private boolean isWinFixed() {
+        return winPos != WindowsPositionType.LEFT && winPos != WindowsPositionType.RIGHT && winPos != WindowsPositionType.LEFT_UP && winPos != WindowsPositionType.RIGHT_UP;
+    }
+
+    public void updateWindow(int offsetX, int offsetY) {
+        winPos = WindowsPositionType.DRAG;
+        winX = offsetX;
+        winY = offsetY;
+        mPreedit.setTranslationX(winX);
+        mPreedit.setTranslationY(winY);
+    }
+
+
+}

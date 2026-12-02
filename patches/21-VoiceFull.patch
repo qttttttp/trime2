@@ -1,0 +1,2972 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index b4cc72f..57e82b7 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -5,6 +5,8 @@
+ @file:Suppress("UnstableApiUsage")
+ 
+ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
++import java.net.URL
++import java.security.MessageDigest
+ import java.util.Properties
+ 
+ plugins {
+@@ -20,6 +22,35 @@ plugins {
+     alias(libs.plugins.ksp)
+ }
+ 
++// ===== 本地 ASR 运行时 AAR：构建期自动下载（推补丁即生效，不依赖 CI workflow） =====
++// 注意:顶层 java 会被 DSL 解析成 java{} 扩展,故用 import 短名;runCatching 规避 try 候选歧义。
++run {
++    val ver = "2.0.3"
++    val aar = rootProject.file("app/libs/sherpa-onnx-$ver.aar")
++    val minSize = 40L * 1024 * 1024
++    if (!aar.isFile || aar.length() < minSize) {
++        val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$ver/sherpa-onnx-$ver.aar"
++        println("[sherpa-onnx] downloading $url")
++        runCatching {
++            aar.parentFile.mkdirs()
++            val conn = URL(url).openConnection()
++            conn.connectTimeout = 30000
++            conn.readTimeout = 300000
++            aar.writeBytes(conn.getInputStream().readBytes())
++        }.onFailure {
++            println("[sherpa-onnx] download failed: ${it.message}")
++        }
++    }
++    if (!aar.isFile || aar.length() < minSize) {
++        throw GradleException("[sherpa-onnx] AAR 未就绪：检查网络，或手动放置 app/libs/sherpa-onnx-$ver.aar")
++    }
++    val hex = MessageDigest.getInstance("SHA-256")
++        .digest(aar.readBytes()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
++    if (hex != "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50") {
++        throw GradleException("[sherpa-onnx] AAR sha256 不匹配: $hex")
++    }
++    println("[sherpa-onnx] AAR ready ${aar.length()} bytes")
++}
+ android {
+     namespace = "com.osfans.trime"
+     compileSdk = 35
+@@ -126,6 +157,16 @@ android {
+     }
+ 
+     packaging {
++        jniLibs {
++            // sherpa-onnx AAR 全量带 4 个 ABI 和多余的 C/C++ 包装 so。
++            // 单 ABI 出包时只保留 jni + runtime 两个即可，省约 2~3MB。
++            // 若把 AAR 换成官方"仅 jniLibs"方案则无需此排除。
++            excludes += listOf(
++                "**/libsherpa-onnx-c-api.so",
++                "**/libsherpa-onnx-cxx-api.so",
++                "**/libonnxruntime4j_jni.so",
++            )
++        }
+         resources {
+             excludes +=
+                 setOf(
+@@ -177,6 +218,9 @@ dependencies {
+     // implementation "io.noties.markwon:ext-strikethrough:4.6.2"
+     // implementation "io.noties.markwon:ext-tables:4.6.2"
+     implementation(files("libs/com.vivo.speechsdk.asr_tts_5.2.4.00_external.aar"))
++    // 本地 ASR（sherpa-onnx）：把 sherpa-onnx-<ver>.aar 放进 app/libs/，
++    // 下面的 fileTree(libs) 会自动纳入。不放此 AAR 时，代码用反射判空降级，
++    // 其余语音引擎（vivo/系统/AI）照常工作，不会编译或运行失败。
+     ksp(project(":codegen"))
+     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"))))
+     implementation(libs.kotlinx.coroutines)
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index ca95dba..d6a74ee 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -102,6 +102,12 @@
+ # 如果你还没有 OkHttp 的基础混淆规则，建议一并加上
+ -keepattributes Signature, InnerClasses, AnnotationDefault
+ 
++# ---- 本地 ASR（sherpa-onnx）----
++# JNI 绑定类必须原样保留，否则 release 包反射调用时类被裁掉。
++-keep class com.k2fsa.sherpa.onnx.** { *; }
++-keepclasseswithmembernames class * { native <methods>; }
++-dontwarn com.k2fsa.sherpa.onnx.**
++
+ # ---- ML Kit 数字墨水 ----
+ # 这类 API 通过 Lua 的 luajava.bindClass 反射调用，R8 静态分析看不到引用，
+ # 不 keep 会被整包裁掉，运行时抛 ClassNotFoundException。
+diff --git a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/java/com/osfans/trime/InputView.java
+index d0c0253..70de5ef 100644
+--- a/app/src/main/java/com/osfans/trime/InputView.java
++++ b/app/src/main/java/com/osfans/trime/InputView.java
+@@ -158,7 +158,27 @@ public class InputView extends FrameLayout implements ResourceFinder {
+     // 主题工作室数据桥接：与视图缓存并行的 Globals 缓存，缓存命中时用它在出口同步快照
+     private final Map<String, Globals> mKeyboardGlobalsCache = new HashMap<>();
+ 
++    /** 键盘切换来源：用户主动切换，记录“临时锁定” */
++    public static final int KBD_MANUAL = 0;
++    /** 按方案自动解析：锁定期间保持用户选中的键盘 */
++    public static final int KBD_AUTO = 1;
++    /** 按输入框类型强制（数字/电话/密码/邮箱）：忽略锁定，保证能输入 */
++    public static final int KBD_FORCED = 2;
++
++    /**
++     * 用户手动切到的键盘（临时锁定）。lock 语义在本版本里原本是断链
++     * （KeyboardView.setLock → mViewCache[".default"]，但没有任何读取点），
++     * 这里补上真正生效的“锁住”：手动 select/工具栏/对话框切换后，
++     * 切换输入框、隐藏键盘再显示都保持该键盘，直到用户再手动换一个或点「自动匹配」。
++     * 静态字段：setTheme 会重建 InputView，锁定状态要跨实例保持。
++     */
++    private static String sLockedKeyboard;
++
+     public void setKeyboard(String id) {
++        setKeyboard(id, KBD_AUTO);
++    }
++
++    public void setKeyboard(String id, int mode) {
+         if (".last".equals(id)) {
+             if (oldView != null)
+                 setKeyboardView(oldView);
+@@ -166,6 +186,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
+         }
+         boolean forceReload = false;
+         if (".reload".equals(id)) {
++            sLockedKeyboard = null;   // 「自动匹配」= 解除锁定
+             // 「重新应用键盘」：连视图缓存一起丢掉，让键盘脚本重跑一遍。
+             // 用于设置里点「自动匹配」（偏好已清空，必须重算），
+             // 以及任何要求把当前键盘完整重建的场合。
+@@ -176,12 +197,31 @@ public class InputView extends FrameLayout implements ResourceFinder {
+             if (TextUtils.isEmpty(id)) id = sLoadedKeyboard;
+             if (TextUtils.isEmpty(id)) return;
+             forceReload = true;
++            mode = KBD_AUTO;
++        }
++        // 自动/强制切换时，先用锁定键盘替换；强制类型（数字/密码框）不走这一步。
++        if (mode == KBD_AUTO && !TextUtils.isEmpty(sLockedKeyboard)) {
++            if (kbdFileExists(sLockedKeyboard)) {
++                id = sLockedKeyboard;
++            } else {
++                sLockedKeyboard = null;
++            }
++        }
++        if (id == null || id.equals(mCurrentSchemaId)) {
++            // 同一个键盘重复手动选择：只有键盘自身 lock=true 时才继续锁定。
++            // lock=false 的键盘（符号、手写、数字等）点一次不该变成全局锁定。
++            if (mode == KBD_MANUAL && !TextUtils.isEmpty(id)) {
++                String kid = getKeyboardId(id);
++                if (isKeyboardLocked(kid)) sLockedKeyboard = kid;
++                else if (!kid.equals(sLockedKeyboard)) sLockedKeyboard = null;
++            }
++            return;
+         }
+-        if (id == null || id.equals(mCurrentSchemaId)) return;
+         // 只在真的要换/重建键盘时打一行，避免每次候选刷新刷屏
+         Log.w("TAG", "setKeyboard:s " + id + (forceReload ? " (reload)" : ""));
+         mCurrentSchemaId = id;
+         id = getKeyboardId(id);
++        final boolean manual = (mode == KBD_MANUAL);
+         if (forceReload) {
+             // 解析后才是真正的键盘名（如 wanxiang），缓存键用的也是它
+             mViewCache.remove(id);
+@@ -211,6 +251,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
+                         // 存入缓存并同步快照，再显示（缓存命中分支稍后也能据此刷新）。
+                         mKeyboardGlobalsCache.put(id, globals);
+                         syncCurrentKeyboardGlobals(id, globals);
++                        if (manual) sLockedKeyboard = isKeyboardLocked(id) ? id : null;
+                         setKeyboardView(ret.touserdata(View.class));
+                         return;
+                     }
+@@ -238,6 +279,7 @@ public class InputView extends FrameLayout implements ResourceFinder {
+                 }
+                 // 主题工作室数据桥接：符号键盘提前 return，出口走不到，这里先同步快照
+                 syncCurrentKeyboardGlobals(id, globals);
++                if (manual) sLockedKeyboard = isKeyboardLocked(id) ? id : null;
+                 TrimeService.getInstance().showCustomView(symbolsView);
+                 mCurrentSchemaId = null;
+                 return;
+@@ -250,12 +292,26 @@ public class InputView extends FrameLayout implements ResourceFinder {
+             mViewCache.put(id, targetView);
+         }
+         setKeyboardView(targetView);
++        // 锁定与否只看键盘自己的 lock 属性：lock=true 才跨输入框/隐藏保持，
++        // lock=false 的手动切换只对当前这次生效，回到默认由下一个 onStartInput 决定。
++        if (manual) sLockedKeyboard = targetView.isLock() ? id : null;
+         // 主题工作室数据桥接：在唯一出口按"最终要显示的键盘"统一同步快照。
+         // 缓存命中时 targetView 来自 mViewCache，globals 从并行缓存取，快照随之刷新；
+         // 缓存未命中时 globals 是本轮新建环境。不再过滤键盘类型，工作室侧适配展示。
+         syncCurrentKeyboardGlobals(id, null);
+     }
+ 
++    /**
++     * 键盘 Lua 里的 lock 属性：true 表示这是该方案的常驻键盘，切换输入框/隐藏后仍保持。
++     * 符号键盘、自定义 View 键盘没有 KeyboardView 实例，从 Globals 快照里读。
++     */
++    private boolean isKeyboardLocked(String id) {
++        KeyboardView view = mViewCache.get(id);
++        if (view != null) return view.isLock();
++        Globals globals = mKeyboardGlobalsCache.get(id);
++        return globals != null && globals.get("lock").toboolean();
++    }
++
+     private String getKeyboardId(String id) {
+         String schemaId = Config.currentSchema();
+ 
+diff --git a/app/src/main/java/com/osfans/trime/RootInputView.java b/app/src/main/java/com/osfans/trime/RootInputView.java
+index abac07a..d96e0d6 100644
+--- a/app/src/main/java/com/osfans/trime/RootInputView.java
++++ b/app/src/main/java/com/osfans/trime/RootInputView.java
+@@ -70,6 +70,7 @@ public class RootInputView extends FrameLayout {
+     private final TrimeService mService;
+     private volatile boolean mDisposed;
+     private ClipboardKeyboardView mClipboardKeyboardView;
++    private VoiceIndicatorView mVoiceIndicator;
+     private int mStartIdx = 0;
+     private int mCompositionMinLength;
+     private RectF mPopupRectF = new RectF();
+@@ -106,6 +107,64 @@ public class RootInputView extends FrameLayout {
+         updateNavigationBar(false);
+         mDisposed = true;
+         mHandler.removeCallbacksAndMessages(null);
++        if (mVoiceIndicator != null) mVoiceIndicator.hideNow();
++    }
++
++    /** 录音开始：在键盘上方浮出动态声波提示（替代开始提示音） */
++    public void showVoiceIndicator() {
++        if (!placeVoiceIndicator()) return;
++        // 新一轮录音开始：先撤掉上一条消息的自动隐藏任务，否则它会在几秒后
++        // 把这一轮正在用的胶囊收掉
++        if (mHandler != null) mHandler.removeCallbacks(mVoiceMsgHide);
++        mVoiceIndicator.show();
++    }
++
++    /** 把浮动提示摆到键盘中部上方；返回 false 表示当前没有可用的 View */
++    private boolean placeVoiceIndicator() {
++        if (mVoiceIndicator == null || mDisposed) return false;
++        int kb = mInputView != null ? mInputView.getHeight() : 0;
++        if (kb <= 0) kb = ThemeManager.getKeyboardHeight();
++        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) mVoiceIndicator.getLayoutParams();
++        // 放在键盘中下部：录音时不会挡住最常用的中间一排，又足够醒目
++        int target = Math.max(ThemeManager.dp2px(30), (int) (kb * 0.72f));
++        if (lp != null && lp.bottomMargin != target) {
++            lp.bottomMargin = target;
++            mVoiceIndicator.setLayoutParams(lp);
++        }
++        return true;
++    }
++
++    /** 录音结束：淡出提示 */
++    public void hideVoiceIndicator() {
++        if (mHandler != null) mHandler.removeCallbacks(mVoiceMsgHide);
++        if (mVoiceIndicator != null) mVoiceIndicator.hideNow();
++    }
++
++    /**
++     * 在浮动胶囊里显示一条提示（错误 / 失败 / 取消），替代 Toast。
++     * 显示几秒后自动淡出；期间录音状态不会把它冲掉。
++     *
++     * @return false 表示当前没有可用的浮动窗口（调用方自行兜底）
++     */
++    public boolean showVoiceMessage(String msg, boolean error) {
++        if (msg == null || !placeVoiceIndicator()) return false;
++        mVoiceIndicator.showMessage(msg.replace('\n', ' '), error);
++        if (mHandler != null) {
++            mHandler.removeCallbacks(mVoiceMsgHide);
++            // 字数多的多留一会儿，够看清
++            long delay = Math.min(5000L, 2200L + msg.length() * 110L);
++            mHandler.postDelayed(mVoiceMsgHide, delay);
++        }
++        return true;
++    }
++
++    private final Runnable mVoiceMsgHide = () -> {
++        if (mVoiceIndicator != null && !mDisposed) mVoiceIndicator.hideNow();
++    };
++
++    /** 录音中的实时状态：按住标记 + 静音倒计时（由 TrimeService 转来，主线程调用） */
++    public void updateVoiceStatus(boolean holding, boolean started, int remainMs) {
++        if (mVoiceIndicator != null) mVoiceIndicator.setStatus(holding, started, remainMs);
+     }
+ 
+     @Override
+@@ -394,6 +453,17 @@ public class RootInputView extends FrameLayout {
+         addView(mRoot, new FrameLayout.LayoutParams(floatMode ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT, ThemeManager.getHeight(), Gravity.BOTTOM));
+         addView(mPreedit, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+         addView(mCloud, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT));
++
++        // 录音浮动提示：贴在键盘区域中部，最后添加保证在最上层
++        // r27.223：宽度 92dp -> 132dp，给右侧的倒计时数字和"按住"图标腾位置
++        mVoiceIndicator = new VoiceIndicatorView(context);
++        // r27.224：宽度改 wrap_content —— 普通态 132dp，消息态按文字自适应
++        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
++                ViewGroup.LayoutParams.WRAP_CONTENT, ThemeManager.dp2px(44),
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
++        vlp.bottomMargin = ThemeManager.dp2px(110);
++        addView(mVoiceIndicator, vlp);
++
+         showToolbarView(true);
+ 
+         mRoot.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+@@ -953,6 +1023,10 @@ public class RootInputView extends FrameLayout {
+     }
+ 
+     public void setKeyboard(String id) {
++        setKeyboard(id, InputView.KBD_MANUAL);
++    }
++
++    public void setKeyboard(String id, int mode) {
+         if (!isActive()) return;
+         mHandler.post(() -> {
+             if (!isActive()) return;
+@@ -976,7 +1050,7 @@ public class RootInputView extends FrameLayout {
+                     return;
+                 default:
+                     showSymbolsView(false);
+-                    mInputView.setKeyboard(id);
++                    mInputView.setKeyboard(id, mode);
+                     return;
+             }
+         });
+diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
+index 579209d..4ca832f 100644
+--- a/app/src/main/java/com/osfans/trime/Speech.java
++++ b/app/src/main/java/com/osfans/trime/Speech.java
+@@ -25,7 +25,6 @@ import android.content.Intent;
+ import android.content.SharedPreferences;
+ import android.content.pm.PackageManager;
+ import android.content.pm.ResolveInfo;
+-import android.media.SoundPool;
+ import android.net.Uri;
+ import android.os.Build;
+ import android.os.Bundle;
+@@ -46,6 +45,8 @@ import android.widget.Toast;
+ 
+ import com.androlua.LuaUtil;
+ import com.osfans.trime.data.opencc.OpenCCDictManager;
++import com.osfans.trime.speech.LocalAsrEngine;
++import com.osfans.trime.speech.LocalModelManager;
+ import com.osfans.trime.speech.RecognizerListener;
+ import com.osfans.trime.speech.VivoRecognizer;
+ import com.osfans.trime.theme.ThemeManager;
+@@ -61,7 +62,6 @@ import java.util.List;
+ 
+ import static android.Manifest.permission.RECORD_AUDIO;
+ import static android.content.Context.VIBRATOR_SERVICE;
+-import static android.media.AudioManager.STREAM_MUSIC;
+ 
+ /**
+  * {@link RecognitionListener 語音輸入}
+@@ -71,15 +71,10 @@ class Speech implements RecognitionListener, RecognizerListener {
+     public static final String NAME = "NAME";
+     public static final String config = "config";
+ 
+-    private SoundPool mSoundPool;   // destroy() 后置 null,playSound 需判空
+     private AiClient mAsrClient;
+     private AudioRecorderHelper mAudioRecorderHelper;
++    private String mLocalModelId = null;   // local:<id> 本地引擎；null 表示非本地引擎
+     private VivoRecognizer vSpeech;
+-    private int mSoundCancel;
+-    private int mSoundError;
+-    private int mSoundStart;
+-    private int mSoundSuccess;
+-    private int mSoundEnd;
+     private final Vibrator mVibrator;
+     private int duration = 10;
+     private SpeechRecognizer speech = null;
+@@ -99,18 +94,20 @@ class Speech implements RecognitionListener, RecognizerListener {
+     public static final int STATE_START = 3;
+     public static final int STATE_CANCEL = -3;
+ 
++    /**
++     * 识别会话号。点击式允许在上一轮还在识别时直接开始新一轮，
++     * 旧回调回来时用会话号丢弃，避免上一次的结果盖住这一轮。
++     */
++    private volatile int mSession;
++
+     public Speech(TrimeService context) {
+         this.context = context;
+         mVibrator = (Vibrator) context.getSystemService(VIBRATOR_SERVICE);
+         SharedPreferences pref = Function.getPref(context);
+         duration = (int) (pref.getInt("key_vibrate_duration", duration) * 1.5);
+ 
+-        mSoundPool = new SoundPool(4, STREAM_MUSIC, 0);
+-        mSoundCancel = mSoundPool.load(context, R.raw.speech_recognition_cancel, 1);
+-        mSoundError = mSoundPool.load(context, R.raw.speech_recognition_error, 1);
+-        mSoundStart = mSoundPool.load(context, R.raw.speech_recognition_start, 1);
+-        mSoundSuccess = mSoundPool.load(context, R.raw.speech_recognition_success, 1);
+-        mSoundEnd = mSoundPool.load(context, R.raw.speech_speech_end, 1);
++        // r27.224：所有提示音（开始/结束/成功/失败/取消）全部移除。
++        // 录音过程由 VoiceIndicatorView 的浮动动画提示，错误/失败/取消也在同一颗胶囊里出文字。
+ 
+         initEngine();
+     }
+@@ -120,13 +117,23 @@ class Speech implements RecognitionListener, RecognizerListener {
+      * 配置取值:
+      *   "ai1"             第一套 AI 引擎,读主题 asr_config(录音后自己发请求)
+      *   "ai2"             第二套 AI 引擎,读主题 asr_config2(录音后自己发请求)
++     *   "local:<id>"      本地引擎(sherpa-onnx),id 见 LocalModelManager
+      *   "vivo"            vivo 语音 SDK
+      *   "默认"             系统默认识别服务 SpeechRecognizer
+      *   "显示名/包名/类名"  系统里某个具体的 RecognitionService(小爱、讯飞、Google 等)
+      */
++    /**
++     * 解析"生效"的识别引擎配置：完全由用户在列表里显式选择的 recognition_service 决定。
++     * 取消"本地优先"自动覆盖——想用本地引擎就在列表里选一个 本地·xxx，否则严格用所选引擎。
++     * 本地模型是否就绪仍由 initEngine/start 各自校验，不影响这里的选择。
++     */
++    private String resolveEngineCfg() {
++        return Function.getPref(context).getString("recognition_service", "vivo");
++    }
++
+     private void initEngine() {
+         releaseEngine();
+-        String cfg = Function.getPref(context).getString("recognition_service", "vivo");
++        String cfg = resolveEngineCfg();
+         mCfg = cfg;
+         mAsrSig = ThemeManager.getAsrConfigSignature();
+         // 按引擎值选对应 client:ai1→asr_config,ai2→asr_config2(没配置则为 null)
+@@ -145,9 +152,26 @@ class Speech implements RecognitionListener, RecognizerListener {
+                 Log.w(TAG, "指定识别服务不可用,回退系统默认: " + pkg + "/" + cls);
+                 speech = createRecognizer(null);
+             }
++        } else if (cfg.startsWith("local:")) {
++            // 本地引擎:复用 AI 录音路径(录 WAV),但不发网络请求,交给 LocalAsrEngine。
++            String id = cfg.substring("local:".length());
++            if (LocalAsrEngine.available() && LocalModelManager.find(id) != null) {
++                mLocalModelId = id;
++                mAudioRecorderHelper = createRecorder();
++                // 本地优先：初始化时即确保模型就绪——先查本地目录导入，没有才在线下载。
++                // 已就绪时 ensure 立即回调、不做任何 IO，可安全重复调用。
++                LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
++                    @Override public void onSuccess(String m) { Log.i(TAG, "本地模型: " + m); }
++                    @Override public void onFailure(String m) { Log.w(TAG, "本地模型: " + m); }
++                    @Override public void onProgress(int p) { }
++                });
++            } else {
++                // AAR 缺失或 id 不认识:不设任何引擎,让 start() 报"无可用引擎",避免误走云端
++                Log.w(TAG, "本地引擎不可用(AAR缺失或未知id): " + id);
++            }
+         } else if (mAsrClient != null) {
+             // ai1/ai2 都走 AI 录音识别路径,只是用的 client(配置)不同。
+-            mAudioRecorderHelper = new AudioRecorderHelper();
++            mAudioRecorderHelper = createRecorder();
+         } else if (cfg.equals("vivo")) {
+             vSpeech = new VivoRecognizer(context, this);
+         } else {
+@@ -166,7 +190,36 @@ class Speech implements RecognitionListener, RecognizerListener {
+         state = STATE_CANCEL;
+     }
+ 
++    /**
++     * 创建录音器，并接线"静音自动结束"：
++     * 说完后静音 voice_silence_timeout_ms（默认 1500ms，0=关闭）就自动调用 stop()，
++     * 用户不必一直按住语音键。
++     */
++    private AudioRecorderHelper createRecorder() {
++        // 第二个参数是单次录音上限：点击式抬手后麦克风会一直开着，
++        // 静音判停被关闭或说话一直没有停顿时，靠它兜底，避免无限录音。
++        AudioRecorderHelper helper = new AudioRecorderHelper(silenceTimeoutMs(), 60000);
++        helper.setOnSilenceStop(() -> {
++            if (state == STATE_BEGIN) {
++                Log.i(TAG, "静音自动结束录音");
++                stop();
++            }
++        });
++        return helper;
++    }
++
++    /** 静音判停时长（毫秒），0 表示不判停 */
++    private int silenceTimeoutMs() {
++        try {
++            int v = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
++            return v >= 0 && v <= 10000 ? v : 1500;
++        } catch (Throwable t) {
++            return 1500;
++        }
++    }
++
+     private void releaseEngine() {
++        mLocalModelId = null;
+         if (mAudioRecorderHelper != null) {
+             try { mAudioRecorderHelper.release(); } catch (Exception ignored) { }
+             mAudioRecorderHelper = null;
+@@ -238,16 +291,8 @@ class Speech implements RecognitionListener, RecognizerListener {
+         return appMap;
+     }
+ 
+-    private void playSound(int id) {
+-        // release() 之后 mSoundPool 为 null。之前直接 play 会触发 native 层的
+-        // "no weak ref, object released" —— 说明销毁后还有回调在播报。
+-        SoundPool pool = mSoundPool;
+-        if (pool != null) {
+-            try {
+-                pool.play(id, 0.5f, 0.5f, 0, 0, 1);
+-            } catch (Throwable ignored) {
+-            }
+-        }
++    /** 触觉反馈：提示音已全部去掉，只留振动（用户关了振动则什么也不做） */
++    private void feedback() {
+         vibrate();
+     }
+ 
+@@ -258,8 +303,27 @@ class Speech implements RecognitionListener, RecognizerListener {
+         }
+     }
+ 
++    /**
++     * 在录音浮动提示里出文字；没有浮动窗口时（键盘已收）才退回 Toast。
++     * 识别失败回调可能来自 OkHttp / 本地识别线程，碰 View 必须切主线程。
++     */
++    private void showNotice(String text, boolean error) {
++        if (Looper.myLooper() == Looper.getMainLooper()) {
++            doShowNotice(text, error);
++        } else {
++            mMainHandler.post(() -> doShowNotice(text, error));
++        }
++    }
++
++    private void doShowNotice(String text, boolean error) {
++        TrimeService svc = TrimeService.getInstance();
++        if (svc == null || !svc.showVoiceMessage(text, error)) {
++            Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
++        }
++    }
++
+     private void alert(String text) {
+-        Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
++        showNotice(text, true);
+     }
+ 
+     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+@@ -309,7 +373,9 @@ class Speech implements RecognitionListener, RecognizerListener {
+         // 兜底:每次开始识别前比对配置,变了就地把引擎换掉。
+         // 常规切换由 VoiceInputDialog → TrimeService.applySpeechEngineChange() 即时处理,
+         // 这里是双保险(asr_config 被主题脚本热改、或偏好在别处被改时也能生效)。
+-        String cfgNow = Function.getPref(context).getString("recognition_service", "vivo");
++        // 用解析后的"生效配置"比对：本地模型下载完成后，下次按语音键会自动切到本地引擎，
++        // 用户关掉"本地优先"开关或显式选了别的引擎也会即时生效。
++        String cfgNow = resolveEngineCfg();
+         String asrSig = ThemeManager.getAsrConfigSignature();
+         boolean engineChanged = mCfg == null || !mCfg.equals(cfgNow);
+         boolean asrChanged = mAsrSig == null || !mAsrSig.equals(asrSig);
+@@ -326,18 +392,18 @@ class Speech implements RecognitionListener, RecognizerListener {
+         }
+ 
+         if (!hasAudioPermission()) {
+-            alert("缺少录音权限，请在系统设置里授予「录音」权限后重试");
+-            playSound(mSoundError);
++            alert("缺少录音权限，请在系统设置中授予");
++            feedback();
+             return;
+         }
+         if (speech == null && vSpeech == null && mAudioRecorderHelper == null) {
+-            alert("没有可用的语音识别引擎，请在语音设置里选择（如小爱同学、Google 语音服务）");
+-            playSound(mSoundError);
++            alert("无可用的识别引擎，请在语音设置中选择");
++            feedback();
+             return;
+         }
+         if (speech != null && mDefaultRecognizer && !SpeechRecognizer.isRecognitionAvailable(context)) {
+-            alert("系统没有默认的语音识别服务，请在语音设置里选择引擎（如小爱同学、Google 语音服务）");
+-            playSound(mSoundError);
++            alert("系统无默认识别服务，请选择其他引擎");
++            feedback();
+             return;
+         }
+         Log.i(TAG, "start " + state);
+@@ -347,8 +413,13 @@ class Speech implements RecognitionListener, RecognizerListener {
+                 break;
+             case STATE_START:
+             case STATE_READY:
++                cancel();
++                break;
+             case STATE_END:
++                // 上一轮已松手、正在识别/上屏：点击式下再点一次是“重新开始”，
++                // 不是只取消。会话号自增后，旧结果回来会被丢弃。
+                 cancel();
++                startListening();
+                 break;
+             default:
+                 startListening();
+@@ -356,8 +427,36 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     private void startListening() {
++        mSession++;
++        if (mLocalModelId != null && !LocalModelManager.isReady(context, mLocalModelId)) {
++            // 本地优先：未就绪时自动触发"本地导入优先→在线下载"，而不是让用户手动去找。
++            // 首次可能正在准备中，提示稍后重试；模型就绪后下次按键直接可用。
++            com.osfans.trime.speech.LocalModelManager.ModelSpec sp = LocalModelManager.find(mLocalModelId);
++            String label = sp == null ? mLocalModelId : sp.label;
++            final String mid = mLocalModelId;
++            LocalModelManager.ensure(context, mid, new LocalModelManager.Callback() {
++                @Override public void onSuccess(String m) { Log.i(TAG, "本地模型: " + m); }
++                @Override public void onFailure(String m) { Log.w(TAG, "本地模型: " + m); }
++                @Override public void onProgress(int p) { }
++            });
++            alert("本地模型「" + label + "」准备中，请稍候");
++            feedback();
++            state = STATE_CANCEL;
++            return;
++        }
+         if (mAudioRecorderHelper != null) {
++            // 静音时长每次重新读：设置里改过之后不必重启输入法，更不能再吃构造时的旧值。
++            mAudioRecorderHelper.setSilenceTimeoutMs(silenceTimeoutMs());
++            // r27.223：VAD 的"是否开口 + 剩余静音毫秒"转给浮动提示，
++            // 在声波动画旁边直接画倒计时数字，不再弹那条 Toast。
++            mAudioRecorderHelper.setOnStatus((started, remainMs) -> {
++                TrimeService s = TrimeService.getInstance();
++                if (s != null) s.updateVoiceStatus(started, remainMs);
++            });
+             mAudioRecorderHelper.startRecord();
++            // 不再播"开始"提示音：改为键盘上方浮出的声波提示。
++            TrimeService svc = TrimeService.getInstance();
++            if (svc != null) svc.showVoiceIndicator();
+             state = STATE_START;
+             state = STATE_BEGIN;
+         } else if (vSpeech != null) {
+@@ -386,9 +485,15 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     public void cancel() {
+-        playSound(mSoundCancel);
++        feedback();   // 只有振动，不再有取消提示音
+         state = STATE_CANCEL;
+-        vibrate();
++        mSession++;   // 取消后，旧识别结果不再上屏
++        TrimeService svc = TrimeService.getInstance();
++        if (svc != null) {
++            svc.hideVoiceIndicator();
++            // 取消也在浮动窗口里说一声（中性灰标，不当作错误）
++            svc.showVoiceMessage("已取消", false);
++        }
+         if (vSpeech != null)
+             vSpeech.cancel();
+         if (speech != null)
+@@ -396,62 +501,105 @@ class Speech implements RecognitionListener, RecognizerListener {
+     }
+ 
+     public void stop() {
+-        Log.i(TAG, "stop");
+-        vibrate();
+-        if (mAudioRecorderHelper != null) {
+-            state = STATE_END;
+-            playSound(mSoundEnd);
+-            byte[] bs = mAudioRecorderHelper.stopRecord();
+-            AiClient.AiCallback cb = new AiClient.AiCallback() {
+-                @Override
+-                public void onSuccess(String result) {
+-                    Log.w(TAG, "onSuccess: " + result);
+-                    playSound(mSoundSuccess);
+-                    state = STATE_DONE;
+-                    if (TrimeService.getInstance() == null) return;
+-                    boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
+-                    boolean s2t = !Rime.getRimeOption("simplification");
+-                    // 回调在 OkHttp 线程,不能直接碰 Lua 和输入连接
+-                    deliverResult(result, s2t2, s2t);
++        // 松手(onUp)在主线程调用：这里任何异常都不能穿透到输入事件分发，
++        // 否则整个输入法进程被打断，表现为"松开语音键就闪退"。
++        try {
++            Log.i(TAG, "stop");
++            // 录音结束，先收掉浮动提示（不再播"结束"提示音）
++            TrimeService svc = TrimeService.getInstance();
++            if (svc != null) svc.hideVoiceIndicator();
++            vibrate();
++            if (mAudioRecorderHelper != null) {
++                state = STATE_END;
++                byte[] bs = mAudioRecorderHelper.stopRecord();
++                // stopRecord() 在 pcmToWav 异常时会返回 null；未判空直接 bs.length
++                // 会在主线程抛 NPE，是"松手闪退"的最直接原因。
++                if (bs == null || bs.length == 0) {
++                    Log.w(TAG, "录音数据为空，跳过识别");
++                    alert("没录到声音，请靠近麦克风重试");
++                    feedback();
++                    state = STATE_CANCEL;
++                    return;
+                 }
+-
+-                @Override
+-                public void onFailure(Exception e) {
+-                    Log.w(TAG, "onFailure: " + e.getMessage());
+-                    state = STATE_ERROR;
+-                    playSound(mSoundError);
+-                    alert(e.getMessage() == null ? "语音识别失败" : e.getMessage());
++                // 按住没说话：整段没有 120ms 以上的有效语音，直接不发识别请求。
++                // 否则 SenseVoice / Whisper 会在纯静音上幻觉出 "Yeah."、"Thank you."
++                // 这类短句并直接上屏。
++                if (!mAudioRecorderHelper.lastHadSpeech()) {
++                    Log.w(TAG, "整段无有效语音，跳过识别");
++                    alert("没听到声音，请再说一次");
++                    feedback();
++                    state = STATE_CANCEL;
++                    return;
+                 }
+-            };
+-            // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
+-            // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
+-            if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
+-                Log.i(TAG, "录音转写: " + bs.length + "B");
+-                mAsrClient.transcribeAudio(bs, cb);
+-            } else if (mAsrClient != null) {
+-                mAsrClient.recognizeAudio(bs, cb);
++                final int wavLen = bs.length;
++                final int sid = mSession;
++                AiClient.AiCallback cb = new AiClient.AiCallback() {
++                    @Override
++                    public void onSuccess(String result) {
++                        if (sid != mSession) {
++                            Log.i(TAG, "丢弃过期识别结果(会话 " + sid + " != " + mSession + ")");
++                            return;
++                        }
++                        Log.w(TAG, "onSuccess: " + result);
++                        state = STATE_DONE;
++                        if (TrimeService.getInstance() == null) return;
++                        boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
++                        boolean s2t = !Rime.getRimeOption("simplification");
++                        // 回调在 OkHttp 线程,不能直接碰 Lua 和输入连接
++                        deliverResult(result, s2t2, s2t);
++                    }
++
++                    @Override
++                    public void onFailure(Exception e) {
++                        if (sid != mSession) return;   // 过期会话的失败不再弹提示
++                        Log.w(TAG, "onFailure: " + (e == null ? "" : e.getMessage()));
++                        state = STATE_ERROR;
++                        feedback();
++                        alert(e == null || e.getMessage() == null ? "语音识别失败" : e.getMessage());
++                    }
++                };
++                // 本地引擎:不联网,直接把 WAV 交给 sherpa-onnx,复用同一套 cb/s2t/上屏链路。
++                if (mLocalModelId != null) {
++                    Log.i(TAG, "本地识别: " + mLocalModelId + ", " + wavLen + "B");
++                    LocalAsrEngine.recognize(context, mLocalModelId, bs, cb);
++                    return;
++                }
++                // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
++                // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
++                if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
++                    Log.i(TAG, "录音转写: " + wavLen + "B");
++                    mAsrClient.transcribeAudio(bs, cb);
++                } else if (mAsrClient != null) {
++                    mAsrClient.recognizeAudio(bs, cb);
++                }
++                return;
+             }
+-            return;
++            if (vSpeech != null)
++                vSpeech.stop();
++            if (speech != null)
++                speech.stopListening();
++        } catch (Throwable t) {
++            // 兜底：JNI/空指针/状态异常一律吞掉，只记日志，绝不打断输入法进程。
++            Log.w(TAG, "stop failed (ignored)", t);
+         }
+-        if (vSpeech != null)
+-            vSpeech.stop();
+-        if (speech != null)
+-            speech.stopListening();
+     }
+ 
+     public void destroy() {
+         releaseEngine();
+-        SoundPool pool = mSoundPool;
+-        mSoundPool = null;
+-        if (pool != null) {
+-            try { pool.setOnLoadCompleteListener(null); } catch (Throwable ignored) { }
+-            try { pool.release(); } catch (Throwable ignored) { }
+-        }
+     }
+ 
+     /** 窗口隐藏时用:停止识别,但保留对象和引擎,避免每次弹键盘都重新构造 */
+     public void cancelSilently() {
+         state = STATE_CANCEL;
++        TrimeService svc = TrimeService.getInstance();
++        if (svc != null) svc.hideVoiceIndicator();
++        // 本地/AI 引擎走的是自建 AudioRecord：这里必须把录音停掉。
++        // 否则隐藏键盘后麦克风一直被占用，下次复用同一个 Speech 时
++        // startRecord() 因 isRecording=true 直接返回，而 stopRecord() 又会去
++        // join 一个还在 read() 的线程，主线程卡死（安卓 9 上表现为闪退/ANR）。
++        try {
++            if (mAudioRecorderHelper != null) mAudioRecorderHelper.cancelRecording();
++        } catch (Throwable ignored) { }
+         try {
+             if (vSpeech != null) vSpeech.cancel();
+         } catch (Throwable ignored) { }
+@@ -480,7 +628,8 @@ class Speech implements RecognitionListener, RecognizerListener {
+         try {
+             state = STATE_END;
+             Log.i(TAG, "onEndOfSpeech");
+-            playSound(mSoundEnd);
++            TrimeService svc = TrimeService.getInstance();
++            if (svc != null) svc.hideVoiceIndicator();
+         } catch (Throwable e) {
+             Log.w(TAG, "onEndOfSpeech failed", e);
+         }
+@@ -496,13 +645,13 @@ class Speech implements RecognitionListener, RecognizerListener {
+                 // 权限其实有:系统识别服务首次绑定时的偶发误报,识别通常照常进行,
+                 // 弹「权限不足」反而误导,这里只记日志。
+                 if (hasAudioPermission()) return;
+-                alert("缺少录音权限，请在系统设置里授予「录音」权限");
+-                playSound(mSoundError);
++                alert("缺少录音权限，请在系统设置中授予");
++                feedback();
+                 openPermissionSettings();
+                 return;
+             }
+             alert(getErrorText(errorCode));
+-            playSound(mSoundError);
++            feedback();
+         } catch (Throwable e) {
+             Log.w(TAG, "onError failed", e);
+         }
+@@ -524,7 +673,9 @@ class Speech implements RecognitionListener, RecognizerListener {
+             state = STATE_READY;
+             Log.i(TAG, "onReadyForSpeech");
+             //alert("开始说话：");
+-            playSound(mSoundStart);
++            // 系统引擎不给"开始"提示音，统一用浮动声波提示
++            TrimeService svc = TrimeService.getInstance();
++            if (svc != null) svc.showVoiceIndicator();
+             vibrate();
+         } catch (Throwable e) {
+             Log.w(TAG, "onReadyForSpeech failed", e);
+@@ -537,7 +688,6 @@ class Speech implements RecognitionListener, RecognizerListener {
+             if (speech == null)
+                 return;
+             //stop();
+-            playSound(mSoundSuccess);
+             state = STATE_DONE;
+             //Log.i(TAG, "onResults"+results);
+             if (TrimeService.getInstance() == null) return;
+@@ -624,7 +774,6 @@ class Speech implements RecognitionListener, RecognizerListener {
+             if (vSpeech == null && speech == null)
+                 return;
+             //stop();
+-            playSound(mSoundSuccess);
+             state = STATE_DONE;
+             if (TrimeService.getInstance() == null) return;
+             boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
+@@ -640,7 +789,7 @@ class Speech implements RecognitionListener, RecognizerListener {
+         try {
+             state = STATE_ERROR;
+             alert(msg);
+-            playSound(mSoundError);
++            feedback();
+         } catch (Throwable e) {
+             Log.w(TAG, "onError(String) failed", e);
+         }
+diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
+index d5b3849..5034e8f 100644
+--- a/app/src/main/java/com/osfans/trime/TrimeService.java
++++ b/app/src/main/java/com/osfans/trime/TrimeService.java
+@@ -158,6 +158,13 @@ public class TrimeService extends InputMethodService {
+     private String mLastInputClass;
+     private Globals globals;
+     private Speech mSpeech;
++    // 点击式语音：记录语音键按下时刻。抬起时短按（<600ms）视为“点击”，继续录音；
++    // 长按（>=600ms）保持原行为，抬手即停止并识别。
++    // 400ms 太苛刻：手指正常点一下停留 400~500ms 很常见，会被当成“长按松手”立刻结束，
++    // 表现就是“点了以后还没到静音时间就结束”。
++    private static final long VOICE_TAP_MS = 600;
++    private long mVoicePressAt;
++    private boolean mVoicePressPending;
+     private boolean mShowComposingText;
+     private int mCurrSelEnd;
+     private int mCurrSelStart;
+@@ -778,12 +785,16 @@ public class TrimeService extends InputMethodService {
+         int inputClass = inputType & InputType.TYPE_MASK_CLASS;
+         int variation = inputType & InputType.TYPE_MASK_VARIATION;
+         String keyboard = null;
++        // 数字/电话/日期/密码/邮箱：按输入框类型强制，忽略手动锁定，
++        // 否则锁定在 number 时进密码框会没有字母键。
++        boolean forcedKeyboard = false;
+         switch (inputClass) {
+             case InputType.TYPE_CLASS_NUMBER:
+             case InputType.TYPE_CLASS_PHONE:
+             case InputType.TYPE_CLASS_DATETIME:
+                 mTempAsciiMode = true;
+                 keyboard = "number";
++                forcedKeyboard = true;
+                 break;
+             case InputType.TYPE_CLASS_TEXT:
+                 if (variation == InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE) {
+@@ -797,6 +808,7 @@ public class TrimeService extends InputMethodService {
+                         || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) {
+                     mTempAsciiMode = true;
+                     keyboard = "ascii";
++                    forcedKeyboard = true;
+                     inputClass = 0;
+                 } else {
+                     canCompose = true;
+@@ -816,10 +828,12 @@ public class TrimeService extends InputMethodService {
+         //mKeyboardSwitch.init(getMaxWidth()); //橫豎屏切換時重置鍵盤
+         //if (BuildConfig.DEBUG)
+         android.util.Log.w(TAG, "onStartInput: " + keyboard);
+-        if (!TextUtils.isEmpty(keyboard)/* && !keyboard.equals(mLastInputClass)*/)
+-            setKeyboard(keyboard);
+-        else
++        if (!TextUtils.isEmpty(keyboard)) {
++            if (forcedKeyboard) setKeyboardForced(keyboard);
++            else setKeyboardAuto(keyboard);
++        } else {
+             updateRimeOption();
++        }
+         mLastInputClass = keyboard;
+         // canCompose 只描述编辑框类型，引擎就绪和当前方案在实体按键到达时检查。
+         ThemeManager.callFunction("onStartInput", attribute, restarting);
+@@ -900,6 +914,8 @@ public class TrimeService extends InputMethodService {
+                 case KeyEvent.KEYCODE_VOICE_ASSIST: //語音輸入
+                     // 仅工具栏模式没有经过软键盘的 onWindowShown 初始化。
+                     if (mSpeech == null) mSpeech = new Speech(this);
++                    mVoicePressAt = SystemClock.uptimeMillis();
++                    mVoicePressPending = true;
+                     mSpeech.start();
+                     break;
+                 case KeyEvent.KEYCODE_SETTINGS:
+@@ -968,6 +984,24 @@ public class TrimeService extends InputMethodService {
+      * 语音引擎选项被修改后立即生效:让已创建的 Speech 对象按最新 recognition_service
+      * 重建引擎,而不必等下次按语音键(start 里的比对兜底)。由 VoiceInputDialog 保存偏好后调用。
+      */
++    /** 录音浮动提示：替代开始/结束提示音，避免"叮咚"打断用户，也避免被麦克风录进去 */
++    public void showVoiceIndicator() {
++        if (mRootInputView != null) mRootInputView.showVoiceIndicator();
++    }
++
++    public void hideVoiceIndicator() {
++        if (mRootInputView != null) mRootInputView.hideVoiceIndicator();
++    }
++
++    /**
++     * 在录音浮动提示里显示一条消息（错误 / 失败 / 取消），替代 Toast + 提示音。
++     *
++     * @return false 表示当前没有浮动窗口（例如键盘未显示），调用方可回退到 Toast
++     */
++    public boolean showVoiceMessage(String msg, boolean error) {
++        return mRootInputView != null && mRootInputView.showVoiceMessage(msg, error);
++    }
++
+     public void applySpeechEngineChange() {
+         if (mSpeech != null) {
+             mSpeech.reloadEngine();
+@@ -976,16 +1010,40 @@ public class TrimeService extends InputMethodService {
+     }
+ 
+     public void onUp(int keyCode) {
++        // 先把"语音键按下"标志取走并复位，再做判空。
++        // 原来先判空return，mSpeech 恰好为 null 时标志会残留到下一次抬起，
++        // 那次 fromVoiceKey 为真、held 却按旧时刻算，直接走 stop() 提前结束录音。
++        boolean fromVoiceKey = mVoicePressPending;
++        long held = fromVoiceKey ? SystemClock.uptimeMillis() - mVoicePressAt : Long.MAX_VALUE;
++        mVoicePressPending = false;
++
+         // 注意:debug 包里这行日志会取 mSpeech.getState(),mSpeech 可能还没创建(懒加载)
+         // 或已随窗口隐藏被销毁,不判空会直接空指针 → 输入法被打断,表现为打字卡顿/闪断
+         if (mSpeech == null) return;
+-        if (BuildConfig.DEBUG && mSpeech != null)
++        if (BuildConfig.DEBUG)
+             android.util.Log.i(TAG, "onUp: " + keyCode + ":" + mSpeech.getState());
+-        if (mSpeech != null) {
+-            if (mSpeech.getState() == Speech.STATE_BEGIN)
++
++        int st = mSpeech.getState();
++        if (st == Speech.STATE_BEGIN) {
++            // 点击式：语音键短按后抬手不停止，继续录到静音超时或再点一次。
++            // 长按（或非语音键的抬起）保持原行为：抬手即停止并识别。
++            // 短按抬手不再弹 Toast 说明——倒计时数字和"按住"图标已经在浮动提示里显示。
++            if (!(fromVoiceKey && held < VOICE_TAP_MS)) {
+                 mSpeech.stop();
+-            else if (mSpeech.getState() == Speech.STATE_READY || mSpeech.getState() == Speech.STATE_START)
+-                mSpeech.cancel();
++            }
++        } else if (st == Speech.STATE_READY || st == Speech.STATE_START) {
++            mSpeech.cancel();
++        }
++    }
++
++    /**
++     * 录音状态回传（由 AudioRecorderHelper 在录音线程判停后 post 到主线程）：
++     * 把"是否按住语音键 + 静音倒计时剩余毫秒"交给浮动提示自己画。
++     * holding 取 mVoicePressPending：只有真正按着不放才是 true，点击式抬手后为 false。
++     */
++    public void updateVoiceStatus(boolean started, int remainMs) {
++        if (mRootInputView != null) {
++            mRootInputView.updateVoiceStatus(mVoicePressPending, started, remainMs);
+         }
+     }
+ 
+@@ -1505,7 +1563,18 @@ public class TrimeService extends InputMethodService {
+     }
+ 
+     public void setKeyboard(String id) {
+-        mRootInputView.setKeyboard(id);
++        // 用户主动切换（select / 工具栏 / 对话框）：记录临时锁定
++        mRootInputView.setKeyboard(id, InputView.KBD_MANUAL);
++    }
++
++    /** 按方案自动解析：锁定期间保持用户手动选中的键盘 */
++    public void setKeyboardAuto(String id) {
++        mRootInputView.setKeyboard(id, InputView.KBD_AUTO);
++    }
++
++    /** 按输入框类型强制切换（数字/电话/密码/邮箱）：忽略锁定 */
++    public void setKeyboardForced(String id) {
++        mRootInputView.setKeyboard(id, InputView.KBD_FORCED);
+     }
+ 
+     public void setKeyboard(View id) {
+diff --git a/app/src/main/java/com/osfans/trime/VoiceIndicatorView.java b/app/src/main/java/com/osfans/trime/VoiceIndicatorView.java
+new file mode 100644
+index 0000000..86723a7
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/VoiceIndicatorView.java
+@@ -0,0 +1,307 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package com.osfans.trime;
++
++import android.animation.ValueAnimator;
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.graphics.Typeface;
++import android.view.View;
++import android.view.animation.LinearInterpolator;
++
++/**
++ * 录音中的浮动提示：一颗半透明胶囊里几根声波条随节奏起伏，整体缓慢上下浮动。
++ * 用来替代"开始/结束"提示音——不打断用户，也不会被麦克风录进去。
++ *
++ * <p>r27.223：胶囊右侧增加两样简易提示（替代原来那条"正在录音，静音 1.5 秒后自动结束"的 Toast）：
++ * <ul>
++ *   <li>静音倒计时数字：只显示数字本身，单位是"十分之一秒"（100ms），
++ *       即 1500ms 的静音时长显示为 15 → 递减到 0；说话时回到满值，没开口时不显示；</li>
++ *   <li>"按住"图标：真正按着语音键时（长按）在数字右侧画一个按下的小按键，
++ *       点击式抬手后继续录音则不画——一眼能看出现在是"按住说话"还是"点击式"。</li>
++ * </ul>
++ *
++ * <p>r27.224：错误 / 失败 / 取消不再弹 Toast、不再响提示音，改为在同一颗胶囊里
++ * 显示一行文字（左侧一个小圆标）。胶囊宽度按文字自适应（{@code wrap_content}），
++ * 超出屏幕宽度时自动截断加省略号。
++ */
++public class VoiceIndicatorView extends View {
++
++    private static final int BAR_COUNT = 5;
++
++    /** 声波条组的最小中心位置（dp）的一半：窄屏时保证条不会贴到胶囊左边缘 */
++    private static final float BAR_AREA_DP = 54f;
++
++    /** 普通录音态胶囊宽度（dp） */
++    private static final float NORMAL_W_DP = 132f;
++    /** 消息态最小/最大宽度（dp）；最大另受屏幕宽度 86% 限制 */
++    private static final float MSG_MIN_W_DP = 88f;
++    /** 胶囊高度（dp） */
++    private static final float HEIGHT_DP = 44f;
++
++    private static final float PAD_L_DP = 12f;
++    private static final float PAD_R_DP = 12f;
++    private static final float ICON_R_DP = 6.5f;
++    private static final float ICON_GAP_DP = 7f;
++
++    private final Paint mBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mMarkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mMsgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final RectF mRect = new RectF();
++    private final float mDensity;
++
++    private ValueAnimator mAnimator;
++    private float mPhase;
++
++    /** 倒计时数字文本（"" 表示不显示） */
++    private String mCount = "";
++    /** 是否正按住语音键 */
++    private boolean mHolding;
++    /** 消息文本（null 表示普通录音态） */
++    private String mMessage;
++    /** 消息是否为错误（决定圆标颜色/符号） */
++    private boolean mError;
++
++    public VoiceIndicatorView(Context context) {
++        super(context);
++        mDensity = getResources().getDisplayMetrics().density;
++        // r27.224：胶囊改为半透明（75%），后面的键盘仍能透出来，不显得压屏
++        mBgPaint.setColor(0xC0202124);
++        mBarPaint.setColor(0xFFFFFFFF);
++        mBarPaint.setStrokeCap(Paint.Cap.ROUND);
++        mTextPaint.setColor(0xFFFFFFFF);
++        mTextPaint.setTypeface(Typeface.MONOSPACE);
++        mTextPaint.setTextSize(13f * mDensity);
++        mTextPaint.setTextAlign(Paint.Align.RIGHT);
++        mIconPaint.setColor(0xFFFFFFFF);
++        mIconPaint.setStyle(Paint.Style.STROKE);
++        mMarkPaint.setColor(0xFFFFFFFF);
++        mMarkPaint.setTypeface(Typeface.DEFAULT_BOLD);
++        mMarkPaint.setTextSize(10f * mDensity);
++        mMarkPaint.setTextAlign(Paint.Align.CENTER);
++        mMsgPaint.setColor(0xFFFFFFFF);
++        mMsgPaint.setTextSize(12.5f * mDensity);
++        mMsgPaint.setTextAlign(Paint.Align.LEFT);
++        // 半透明底子上一圈极淡的白边，边界更清楚，也不抢内容
++        mBorderPaint.setColor(0x33FFFFFF);
++        mBorderPaint.setStyle(Paint.Style.STROKE);
++        mBorderPaint.setStrokeWidth(1f * mDensity);
++        setAlpha(0f);
++        setVisibility(GONE);
++        setClickable(false);
++        setFocusable(false);
++    }
++
++    /** 普通录音开始：显示声波，清掉上一轮残留的数字与消息 */
++    public void show() {
++        mMessage = null;
++        mError = false;
++        mCount = "";
++        mHolding = false;
++        appear();
++        requestLayout();
++    }
++
++    /** 显示一条消息（错误/失败/取消），替代 Toast */
++    public void showMessage(String msg, boolean error) {
++        if (msg == null || msg.isEmpty()) return;
++        mMessage = msg;
++        mError = error;
++        mCount = "";
++        mHolding = false;
++        appear();
++        // 文字长度变了，宽度要重新量（wrap_content 走 onMeasure）
++        requestLayout();
++    }
++
++    /** 淡入并保证波浪动画在跑 */
++    private void appear() {
++        animate().cancel();
++        setVisibility(VISIBLE);
++        setAlpha(0f);
++        setTranslationY(6f * mDensity);
++        animate().alpha(1f).translationY(0f).setDuration(160).start();
++        if (mAnimator == null) {
++            mAnimator = ValueAnimator.ofFloat(0f, 1f);
++            mAnimator.setDuration(1400);
++            mAnimator.setRepeatCount(ValueAnimator.INFINITE);
++            mAnimator.setInterpolator(new LinearInterpolator());
++            mAnimator.addUpdateListener(a -> {
++                mPhase = (float) a.getAnimatedValue();
++                invalidate();
++            });
++        }
++        if (!mAnimator.isStarted()) mAnimator.start();
++        invalidate();
++    }
++
++    /** 淡出，动画结束后隐藏 */
++    public void hideNow() {
++        if (mAnimator != null) mAnimator.cancel();
++        // 收起时清空状态，下一次录音不会残留上一轮的数字与消息
++        mCount = "";
++        mHolding = false;
++        mMessage = null;
++        mError = false;
++        if (getVisibility() != VISIBLE) return;
++        animate().cancel();
++        animate().alpha(0f).setDuration(150).withEndAction(() -> setVisibility(GONE)).start();
++    }
++
++    /**
++     * 录音实时状态（主线程调用）。
++     *
++     * @param holding  是否正按住语音键（长按）；点击式抬手后为 false
++     * @param started  是否已经检测到说话（没开口前不计静音，不显示数字）
++     * @param remainMs 静音倒计时剩余毫秒；&lt;0 表示不判停
++     */
++    public void setStatus(boolean holding, boolean started, int remainMs) {
++        if (mMessage != null) return;   // 消息优先，别被录音状态冲掉
++        String count = (started && remainMs >= 0)
++                ? String.valueOf((remainMs + 99) / 100)   // 1500ms → 15
++                : "";
++        if (count.equals(mCount) && holding == mHolding) return;
++        mCount = count;
++        mHolding = holding;
++        invalidate();
++    }
++
++    @Override
++    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++        int h = Math.round(HEIGHT_DP * mDensity);
++        int w;
++        if (mMessage != null) {
++            float textW = mMsgPaint.measureText(mMessage);
++            w = Math.round(PAD_L_DP * mDensity + ICON_R_DP * 2 * mDensity
++                    + ICON_GAP_DP * mDensity + textW + PAD_R_DP * mDensity);
++            int maxW = Math.round(getResources().getDisplayMetrics().widthPixels * 0.86f);
++            if (w > maxW) w = maxW;
++            int minW = Math.round(MSG_MIN_W_DP * mDensity);
++            if (w < minW) w = minW;
++        } else {
++            w = Math.round(NORMAL_W_DP * mDensity);
++        }
++        setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec));
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        if (mAnimator != null) {
++            mAnimator.cancel();
++            mAnimator = null;
++        }
++        super.onDetachedFromWindow();
++    }
++
++    @Override
++    protected void onDraw(Canvas canvas) {
++        super.onDraw(canvas);
++        float w = getWidth();
++        float h = getHeight();
++        if (w <= 0 || h <= 0) return;
++
++        // 整体缓慢浮动 ±3dp，配合声波起伏，视觉上"飘"在键盘上方
++        float floatY = (float) Math.sin(mPhase * Math.PI * 2) * 3f * mDensity;
++        canvas.save();
++        canvas.translate(0f, floatY);
++
++        mRect.set(0f, 0f, w, h);
++        float radius = h / 2f;
++        canvas.drawRoundRect(mRect, radius, radius, mBgPaint);
++        canvas.drawRoundRect(mRect, radius, radius, mBorderPaint);
++
++        if (mMessage != null) {
++            drawMessage(canvas, w, h);
++        } else {
++            drawBars(canvas, w, h);
++            drawCount(canvas, w, h);
++        }
++
++        canvas.restore();
++    }
++
++    /** 消息态：左侧圆标 + 一行文字 */
++    private void drawMessage(Canvas canvas, float w, float h) {
++        float cy = h / 2f;
++        float cx = PAD_L_DP * mDensity + ICON_R_DP * mDensity;
++
++        // 圆标：错误用红底，普通（取消等）用灰底；中间画 ! 或 i
++        mIconPaint.setStyle(Paint.Style.FILL);
++        mIconPaint.setColor(mError ? 0xFFE05A4E : 0xFF7E8794);
++        canvas.drawCircle(cx, cy, ICON_R_DP * mDensity, mIconPaint);
++
++        mMarkPaint.setColor(0xFFFFFFFF);
++        Paint.FontMetrics mf = mMarkPaint.getFontMetrics();
++        float baseY = cy - (mf.ascent + mf.descent) / 2f;
++        canvas.drawText(mError ? "!" : "i", cx, baseY, mMarkPaint);
++
++        // 文字：可用宽度受限时逐字截断
++        float left = cx + ICON_R_DP * mDensity + ICON_GAP_DP * mDensity;
++        float avail = w - left - PAD_R_DP * mDensity;
++        String txt = mMessage;
++        if (mMsgPaint.measureText(txt) > avail) {
++            while (txt.length() > 1 && mMsgPaint.measureText(txt + "…") > avail) {
++                txt = txt.substring(0, txt.length() - 1);
++            }
++            txt = txt + "…";
++        }
++        Paint.FontMetrics fm = mMsgPaint.getFontMetrics();
++        canvas.drawText(txt, left, cy - (fm.ascent + fm.descent) / 2f, mMsgPaint);
++    }
++
++    /** 普通态：声波条 */
++    private void drawBars(Canvas canvas, float w, float h) {
++        // 右侧固定预留"2 位数字 + 间距 + 按住图标"的宽度，条组按剩余空间居中；
++        // 这样数字出现/消失、位数变化时条的位置都不跳。
++        float reserve = 16f * mDensity + 8f * mDensity + 17f * mDensity + 10f * mDensity;
++        float cx = Math.max(BAR_AREA_DP * mDensity / 2f, (w - reserve) / 2f);
++        float cy = h / 2f;
++        float gap = 7f * mDensity;
++        float total = (BAR_COUNT - 1) * gap;
++        mBarPaint.setStrokeWidth(4.5f * mDensity);
++        float maxBar = h * 0.46f;
++        float minBar = 3f * mDensity;
++
++        for (int i = 0; i < BAR_COUNT; i++) {
++            // 每根条错开相位，形成从左到右流动的波浪
++            float t = (mPhase + i * 0.14f) % 1f;
++            float level = 0.25f + 0.75f * (float) Math.abs(Math.sin(t * Math.PI * 2));
++            float barH = minBar + (maxBar - minBar) * level;
++            float x = cx - total / 2f + i * gap;
++            canvas.drawLine(x, cy - barH / 2f, x, cy + barH / 2f, mBarPaint);
++        }
++    }
++
++    /** 普通态：右侧倒计时数字 + 按住图标 */
++    private void drawCount(Canvas canvas, float w, float h) {
++        float cy = h / 2f;
++        float textRight = w - (mHolding ? 30f * mDensity : 12f * mDensity);
++        if (mCount.length() > 0) {
++            Paint.FontMetrics fm = mTextPaint.getFontMetrics();
++            float baseY = cy - (fm.ascent + fm.descent) / 2f;
++            canvas.drawText(mCount, textRight, baseY, mTextPaint);
++        }
++
++        // ---- 最右：按住语音键时的"按下"图标（方框 + 内部实心点）----
++        if (mHolding) {
++            float icx = w - 16f * mDensity;
++            float halfW = 5.5f * mDensity;
++            float halfH = 6f * mDensity;
++            mIconPaint.setColor(0xFFFFFFFF);
++            mIconPaint.setStyle(Paint.Style.STROKE);
++            mIconPaint.setStrokeWidth(1.5f * mDensity);
++            canvas.drawRoundRect(icx - halfW, cy - halfH, icx + halfW, cy + halfH,
++                    2f * mDensity, 2f * mDensity, mIconPaint);
++            mIconPaint.setStyle(Paint.Style.FILL);
++            canvas.drawCircle(icx, cy + 1.6f * mDensity, 2.4f * mDensity, mIconPaint);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+index a18cfb0..384b1b6 100644
+--- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
+@@ -17,9 +17,16 @@ import android.content.pm.ServiceInfo;
+ import android.provider.Settings;
+ import android.speech.RecognitionService;
+ import android.text.TextUtils;
++import android.util.TypedValue;
++import android.view.View;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++import android.widget.Toast;
+ 
+ import com.androlua.LuaApplication;
+ import com.osfans.trime.AiClient;
++import com.osfans.trime.speech.LocalAsrEngine;
++import com.osfans.trime.speech.LocalModelManager;
+ import com.osfans.trime.TrimeService;
+ import com.osfans.trime.theme.ThemeManager;
+ import com.osfans.trime.util.Function;
+@@ -66,6 +73,18 @@ public class VoiceInputDialog {
+             values.add("ai2");
+         }
+ 
++        // 本地引擎(sherpa-onnx):列出已定义的模型,标记是否已下载;缺库时给出提示项
++        if (LocalAsrEngine.available()) {
++            for (LocalModelManager.ModelSpec spec : LocalModelManager.specs()) {
++                boolean ready = LocalModelManager.isReady(context, spec.id);
++                labels.add("本地·" + spec.label + (ready ? "  ✓已下载" : "  ○未下载"));
++                values.add("local:" + spec.id);
++            }
++        } else {
++            labels.add("本地引擎（未集成 sherpa-onnx 库）");
++            values.add("local:__unavailable__");
++        }
++
+         // 列出系统里所有实现了 RecognitionService 的引擎(小爱、讯飞、Google、搜狗等)
+         Set<String> seen = new HashSet<>();
+         for (String[] e : listRecognitionServices(context.getPackageManager())) {
+@@ -94,13 +113,53 @@ public class VoiceInputDialog {
+ 
+         final String[] mValues = values.toArray(new String[0]);
+         final String[] mEngines = labels.toArray(new String[0]);
++        final int currentIdx = idx;
++
++        // 标题区：主标题 + 一行「静音自动结束」设置。
++        // 该参数对本地引擎和 AI 引擎（ai1/ai2）都生效（两者都走整段录音识别），
++        // vivo/系统引擎由系统自己判停，所以不放进引擎列表，免得被当成一个引擎。
++        final LinearLayout header = new LinearLayout(context);
++        header.setOrientation(LinearLayout.VERTICAL);
++        int padH = dp(context, 24);
++        header.setPadding(padH, dp(context, 20), padH, dp(context, 6));
+ 
+-        mDig = new AlertDialog.Builder(context)
+-                .setTitle("语音识别引擎")
++        TextView titleView = new TextView(context);
++        titleView.setText("语音识别引擎");
++        titleView.setTextSize(20);
++        titleView.setTextColor(themeColor(context, android.R.attr.textColorPrimary, 0xFF212121));
++        header.addView(titleView);
++
++        final TextView silenceView = new TextView(context);
++        silenceView.setText(silenceLabel(context));
++        silenceView.setTextSize(13);
++        silenceView.setTextColor(themeColor(context, android.R.attr.colorAccent, 0xFF1565C0));
++        silenceView.setPadding(0, dp(context, 6), 0, 0);
++        silenceView.setClickable(true);
++        header.addView(silenceView);
++
++        final AlertDialog dig = new AlertDialog.Builder(context)
++                .setCustomTitle(header)
+                 .setSingleChoiceItems(mEngines, idx, new DialogInterface.OnClickListener() {
+                     @Override
+                     public void onClick(DialogInterface dialog, int which) {
+-                        Function.saveString(LuaApplication.getInstance(), "recognition_service", mValues[which]);
++                        String chosen = mValues[which];
++                        // 本地引擎未就绪：先弹窗说明（体积/联网/手动放置），确认后才下载，
++                        // 并给出进度、可随时取消。不要用 Toast 一句话带过。
++                        if (chosen.startsWith("local:") && !"local:__unavailable__".equals(chosen)) {
++                            final String id = chosen.substring("local:".length());
++                            if (!LocalModelManager.isReady(context, id)) {
++                                // 选中态先还原，等模型就绪后再真正切换引擎
++                                if (dialog instanceof AlertDialog) {
++                                    ((AlertDialog) dialog).getListView().setItemChecked(currentIdx, true);
++                                }
++                                showLocalModelDialog(context, id, dialog);
++                                return;
++                            }
++                        } else if ("local:__unavailable__".equals(chosen)) {
++                            Toast.makeText(context, "当前 APK 未集成 sherpa-onnx，请换用带本地引擎的版本", Toast.LENGTH_LONG).show();
++                            return;
++                        }
++                        Function.saveString(LuaApplication.getInstance(), "recognition_service", chosen);
+                         // 立即让已运行的输入法重建语音引擎,不必重启键盘/输入法。
+                         // 输入法服务未运行时 getInstance() 为 null,下次启动创建 Speech 时会读到新配置。
+                         TrimeService svc = TrimeService.getInstance();
+@@ -110,6 +169,166 @@ public class VoiceInputDialog {
+                 })
+                 .setNegativeButton(android.R.string.cancel, null)
+                 .create();
++
++        mDig = dig;
++        silenceView.setOnClickListener(new View.OnClickListener() {
++            @Override
++            public void onClick(View v) {
++                showSilencePicker(context, silenceView);
++            }
++        });
++    }
++
++    /**
++     * 本地模型未就绪时的说明 / 下载弹窗。
++     * 模型 150MB 级，必须让用户先知道体积、联网时机和手动放置方式，
++     * 下载过程要能看到百分比，并且能取消（中断连接，不用等下一块数据）。
++     */
++    private static void showLocalModelDialog(final Context context, final String id,
++                                             final DialogInterface engineDialog) {
++        final LocalModelManager.ModelSpec spec = LocalModelManager.find(id);
++        String label = spec == null ? id : spec.label;
++
++        final boolean[] downloading = {false};
++        final int[] lastPercent = {-1};
++
++        final AlertDialog d = new AlertDialog.Builder(context)
++                .setTitle("本地语音模型 · " + label)
++                .setMessage("这个引擎完全在本机运行，音频不会上传。\n\n"
++                        + "首次使用需要下载模型（约 150 MB），只有下载时需要联网；"
++                        + "装好后飞行模式也能用。\n\n"
++                        + "也可以手动把模型文件夹或 ZIP 放到 Download/sherpa_models/ 下，"
++                        + "程序会优先从本机导入，不再联网。")
++                .setPositiveButton("下载", null)
++                .setNegativeButton("取消", null)
++                .create();
++
++        // 点外部不关闭；按返回键关闭时视为取消，别让下载在后台悄悄继续
++        d.setCanceledOnTouchOutside(false);
++        d.setOnCancelListener(di -> {
++            if (downloading[0]) LocalModelManager.cancel(id);
++        });
++
++        d.setOnShowListener(x -> {
++            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
++                if (downloading[0]) {
++                    // 下载中：取消
++                    LocalModelManager.cancel(id);
++                    return;
++                }
++                downloading[0] = true;
++                lastPercent[0] = -1;
++                d.setMessage("正在准备模型…");
++                d.getButton(AlertDialog.BUTTON_POSITIVE).setText("取消下载");
++                d.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
++
++                LocalModelManager.ensure(context, id, new LocalModelManager.Callback() {
++                    @Override
++                    public void onProgress(int p) {
++                        if (p == lastPercent[0]) return;
++                        lastPercent[0] = p;
++                        d.setMessage(p >= 92 ? "正在解压并校验模型…"
++                                : "正在下载模型… " + Math.max(0, Math.min(100, p)) + "%");
++                    }
++
++                    @Override
++                    public void onSuccess(String m) {
++                        downloading[0] = false;
++                        // 就绪后才真正切换引擎，避免“选了但用不了”
++                        Function.saveString(LuaApplication.getInstance(),
++                                "recognition_service", "local:" + id);
++                        TrimeService svc = TrimeService.getInstance();
++                        if (svc != null) svc.applySpeechEngineChange();
++                        d.dismiss();
++                        if (engineDialog != null) engineDialog.dismiss();
++                        Toast.makeText(context, m, Toast.LENGTH_SHORT).show();
++                    }
++
++                    @Override
++                    public void onFailure(String m) {
++                        downloading[0] = false;
++                        boolean cancelled = LocalModelManager.CANCELLED.equals(m);
++                        d.setMessage(cancelled
++                                ? "已取消下载，模型未安装，本地引擎暂时不可用。"
++                                : "下载失败：" + m + "\n\n可以重试，或手动把模型放到 "
++                                + "Download/sherpa_models/ 下再选。");
++                        d.getButton(AlertDialog.BUTTON_POSITIVE)
++                                .setText(cancelled ? "重新下载" : "重试");
++                        d.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
++                    }
++                });
++            });
++
++            d.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
++                if (downloading[0]) LocalModelManager.cancel(id);
++                d.dismiss();
++            });
++        });
++        d.show();
++    }
++
++    /** 静音自动结束的当前设置文案 */
++    private static String silenceLabel(Context context) {
++        int ms = 1500;
++        try {
++            ms = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
++        } catch (Throwable ignored) {
++        }
++        if (ms <= 0) return "静音不自动结束（本地/AI 引擎有效）";
++        return String.format(java.util.Locale.US, "静音 %.1f 秒结束（本地/AI 引擎有效）", ms / 1000f);
++    }
++
++    /** dp → px */
++    private static int dp(Context context, int v) {
++        return Math.round(v * context.getResources().getDisplayMetrics().density);
++    }
++
++    /** 取主题里的颜色属性，取不到时用兜底色 */
++    private static int themeColor(Context context, int attr, int fallback) {
++        try {
++            TypedValue tv = new TypedValue();
++            if (context.getTheme().resolveAttribute(attr, tv, true)) {
++                if (tv.type >= TypedValue.TYPE_FIRST_COLOR_INT
++                        && tv.type <= TypedValue.TYPE_LAST_COLOR_INT) {
++                    return tv.data;
++                }
++                if (tv.resourceId != 0) {
++                    return context.getResources().getColor(tv.resourceId);
++                }
++            }
++        } catch (Throwable ignored) {
++        }
++        return fallback;
++    }
++
++    /** 二级弹窗：选择静音判停时长；选完只刷新标题行，不关掉引擎列表 */
++    private static void showSilencePicker(final Context context, final TextView labelView) {
++        final int[] values = {0, 1000, 1500, 2000, 3000};
++        final String[] names = {"关闭（说完点一下结束）", "1.0 秒", "1.5 秒", "2.0 秒", "3.0 秒"};
++        int cur = 1500;
++        try {
++            cur = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
++        } catch (Throwable ignored) {
++        }
++        int checked = 2;
++        for (int i = 0; i < values.length; i++) {
++            if (values[i] == cur) checked = i;
++        }
++        new AlertDialog.Builder(context)
++                .setTitle("静音多久自动结束录音（本地 / AI 引擎）")
++                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
++                    @Override
++                    public void onClick(DialogInterface d, int which) {
++                        Function.getPref(context).edit()
++                                .putInt("voice_silence_timeout_ms", values[which]).apply();
++                        Toast.makeText(context, "已设为" + names[which] + "，下次录音生效",
++                                Toast.LENGTH_SHORT).show();
++                        labelView.setText(silenceLabel(context));
++                        d.dismiss();
++                    }
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
+     }
+ 
+     /** 选项括号里的模式说明:专用转写 / 多模态,跟随 client 实际判定的模式 */
+diff --git a/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
+new file mode 100644
+index 0000000..1ded39d
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/speech/LocalAsrEngine.java
+@@ -0,0 +1,270 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * LocalAsrEngine.java — trime2 本地 ASR 识别引擎（sherpa-onnx Java API）
++ *
++ * 支持三种离线模型（由 LocalModelManager 下载的本地文件驱动，不联网）：
++ *   sensevoice       OfflineRecognizer + OfflineSenseVoiceModelConfig
++ *   paraformer       OfflineRecognizer + OfflineModelConfig.setTeleSpeech（TeleSpeech CTC 中文非流式）
++ *   zipformer        OfflineRecognizer + OfflineModelConfig.setFireRedAsrCtc（FireRed ASR CTC 中英非流式）
++ *   zipformer_stream OnlineRecognizer + OnlineTransducerModelConfig（X-ASR-480ms 流式）
++ *
++ * 线程模型：
++ *   - recognize() 立即返回，识别在 "asr-local-recognize" 后台线程执行；
++ *   - 回调 AiClient.AiCallback 复用现有 Speech 链路（onSuccess/onFailure），
++ *     onSuccess 回主线程，由 Speech.deliverResult 处理简繁转换与上屏。
++ *   - 模型常驻缓存（ recognizer 只创建一次），卸载策略由 releaseIfIdle() 控制。
++ *
++ * 音频：输入 16kHz/mono/PCM16 的 WAV byte[]（来自 AudioRecorderHelper.stopRecord()）。
++ */
++package com.osfans.trime.speech;
++
++import android.content.Context;
++import android.content.res.AssetManager;
++import android.os.Handler;
++import android.os.Looper;
++
++import com.k2fsa.sherpa.onnx.FeatureConfig;
++import com.k2fsa.sherpa.onnx.OfflineModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineFireRedAsrCtcModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineRecognizer;
++import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
++import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig;
++import com.k2fsa.sherpa.onnx.OfflineStream;
++import com.k2fsa.sherpa.onnx.OnlineModelConfig;
++import com.k2fsa.sherpa.onnx.OnlineRecognizer;
++import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig;
++import com.k2fsa.sherpa.onnx.OnlineStream;
++import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
++import com.osfans.trime.AiClient;
++
++import java.io.File;
++import java.util.Arrays;
++
++public final class LocalAsrEngine {
++    private static final String TAG = "LocalAsr";
++    private static final int SAMPLE_RATE = 16000;
++    private static final Handler MAIN = new Handler(Looper.getMainLooper());
++
++    /** 缓存的 recognizer：模型加载几百 ms～数秒，只做一次 */
++    private static OfflineRecognizer sOffline;
++    private static OnlineRecognizer sOnline;
++    private static String sLoadedId;
++    private static boolean sLoadedStream;
++    private static long sLastUseMs;
++
++    private LocalAsrEngine() {}
++
++    /** 是否支持本地识别（依赖 AAR 是否打入）；用类存在性判断，缺库时不影响其它引擎 */
++    public static boolean available() {
++        try {
++            Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer");
++            return true;
++        } catch (Throwable t) {
++            return false;
++        }
++    }
++
++    /**
++     * 异步识别。回调 onSuccess(String) / onFailure(Exception)，与 AiClient.AiCallback 完全兼容。
++     */
++    public static void recognize(final Context ctx, final String modelId, final byte[] wav,
++                                 final AiClient.AiCallback cb) {
++        new Thread(() -> {
++            try {
++                String text = recognizeSync(ctx, modelId, wav);
++                if (text == null) throw new IllegalStateException("识别结果为空");
++                MAIN.post(() -> { if (cb != null) cb.onSuccess(text); });
++            } catch (final Throwable e) {
++                android.util.Log.w(TAG, "recognize failed", e);
++                MAIN.post(() -> { if (cb != null) cb.onFailure(new Exception(e)); });
++            }
++        }, "asr-local-recognize").start();
++    }
++
++    /** 同步识别（供内部与测试使用）；必须在后台线程调用 */
++    private static String recognizeSync(Context ctx, String modelId, byte[] wav) throws Exception {
++        LocalModelManager.ModelSpec spec = LocalModelManager.find(modelId);
++        if (spec == null) throw new IllegalArgumentException("未知本地模型: " + modelId);
++        if (!LocalModelManager.isReady(ctx, modelId))
++            throw new IllegalStateException("模型未下载或未就绪: " + spec.label);
++
++        float[] samples = wavToFloat(wav);
++        // 静音处理：用能量 VAD 找出有效语音区间，只把这一段送进模型。
++        // 首尾静音不参与推理能明显减少幻觉；整段没说话则直接提示，根本不进 native。
++        int[] bounds = SilenceGate.speechBounds(samples);
++        if (bounds == null) throw new IllegalStateException("没听到声音，请靠近麦克风再说一次");
++        if (bounds[0] > 0 || bounds[1] < samples.length) {
++            samples = Arrays.copyOfRange(samples, bounds[0], bounds[1]);
++        }
++        if (samples.length < SAMPLE_RATE / 10) throw new IllegalStateException("录音太短");
++
++        if (spec.streaming) return recognizeOnline(ctx, modelId, samples);
++        return recognizeOffline(ctx, modelId, samples);
++    }
++
++    private static String recognizeOffline(Context ctx, String id, float[] samples) {
++        ensureOffline(ctx, id);
++        OfflineStream stream = sOffline.createStream();
++        try {
++            stream.acceptWaveform(samples, SAMPLE_RATE);
++            sOffline.decode(stream);
++            String text = sOffline.getResult(stream).getText();
++            sLastUseMs = System.currentTimeMillis();
++            return text == null ? "" : text.trim();
++        } finally {
++            try { stream.release(); } catch (Throwable ignored) {}
++        }
++    }
++
++    private static String recognizeOnline(Context ctx, String id, float[] samples) {
++        ensureOnline(ctx, id);
++        OnlineStream stream = sOnline.createStream("");
++        try {
++            stream.acceptWaveform(samples, SAMPLE_RATE);
++            int guard = 0;
++            while (sOnline.isReady(stream) && guard++ < 10000) sOnline.decode(stream);
++            String text = sOnline.getResult(stream).getText();
++            sLastUseMs = System.currentTimeMillis();
++            return text == null ? "" : text.trim();
++        } finally {
++            try { stream.release(); } catch (Throwable ignored) {}
++        }
++    }
++
++    /** 模型切换或首次使用时重建 recognizer； recognizer 内部持有 native 资源，必须 release */
++    private static synchronized void ensureOffline(Context ctx, String id) {
++        if (sOffline != null && !sLoadedStream && id.equals(sLoadedId)) return;
++        releaseAll();
++        File dir = LocalModelManager.modelDir(ctx, id);
++        File tokens = LocalModelManager.tokensFile(ctx, id);
++        File model = LocalModelManager.modelFile(ctx, id);
++        // 预检：文件缺失/不可读时抛 Java 异常（可被 recognize 的 catch 捕获并提示），
++        // 而不是让 sherpa-onnx 在 native 层直接 exit 杀掉整个进程。
++        requireReadable(tokens, "tokens.txt");
++        requireReadable(model, "model.onnx");
++
++        // sherpa-onnx AAR 打包 kotlin-api：config 为 data class（Java 侧无参构造 + setter），
++        // 识别器构造器需 AssetManager，没有 builder()。
++        OfflineModelConfig mb = new OfflineModelConfig();
++        mb.setTokens(tokens.getAbsolutePath());
++        mb.setNumThreads(2);
++        mb.setProvider("cpu");
++        if ("sensevoice".equals(id)) {
++            OfflineSenseVoiceModelConfig sv = new OfflineSenseVoiceModelConfig();
++            sv.setModel(model.getAbsolutePath());
++            sv.setLanguage("auto");
++            sv.setUseInverseTextNormalization(true);
++            mb.setSenseVoice(sv);
++        } else if ("paraformer".equals(id)) {
++            mb.setTeleSpeech(model.getAbsolutePath());
++        } else {
++            OfflineFireRedAsrCtcModelConfig fr = new OfflineFireRedAsrCtcModelConfig();
++            fr.setModel(model.getAbsolutePath());
++            mb.setFireRedAsrCtc(fr);
++        }
++        FeatureConfig feat = new FeatureConfig();
++        feat.setSampleRate(SAMPLE_RATE);
++        feat.setFeatureDim(80);
++        OfflineRecognizerConfig cfg = new OfflineRecognizerConfig();
++        cfg.setFeatConfig(feat);
++        cfg.setModelConfig(mb);
++        cfg.setDecodingMethod("greedy_search");
++        // 关键：模型文件位于内部存储（绝对路径），AssetManager 必须传 null。
++        // 若传 ctx.getAssets()，sherpa-onnx 会走 AAssetManager 分支去读绝对路径，
++        // 读失败后在 native 层执行 FATAL 退出（日志：Read binary file ... failed），
++        // 整个输入法进程直接被杀，Java 的 try-catch 完全拦不住。
++        sOffline = new OfflineRecognizer((AssetManager) null, cfg);
++        sLoadedId = id; sLoadedStream = false; sLastUseMs = System.currentTimeMillis();
++    }
++
++    private static synchronized void ensureOnline(Context ctx, String id) {
++        if (sOnline != null && sLoadedStream && id.equals(sLoadedId)) return;
++        releaseAll();
++        File dir = LocalModelManager.modelDir(ctx, id);
++        File tokens = LocalModelManager.tokensFile(ctx, id);
++        requireReadable(tokens, "tokens.txt");
++        requireReadable(LocalModelManager.encoderFile(ctx, id), "encoder.onnx");
++        requireReadable(LocalModelManager.decoderFile(ctx, id), "decoder.onnx");
++        requireReadable(LocalModelManager.joinerFile(ctx, id), "joiner.onnx");
++        OnlineTransducerModelConfig transducer = new OnlineTransducerModelConfig();
++        transducer.setEncoder(LocalModelManager.encoderFile(ctx, id).getAbsolutePath());
++        transducer.setDecoder(LocalModelManager.decoderFile(ctx, id).getAbsolutePath());
++        transducer.setJoiner(LocalModelManager.joinerFile(ctx, id).getAbsolutePath());
++        OnlineModelConfig modelConfig = new OnlineModelConfig();
++        modelConfig.setTransducer(transducer);
++        modelConfig.setTokens(tokens.getAbsolutePath());
++        modelConfig.setNumThreads(2);
++        modelConfig.setProvider("cpu");
++        modelConfig.setModelType("zipformer2");
++        FeatureConfig feat2 = new FeatureConfig();
++        feat2.setSampleRate(SAMPLE_RATE);
++        feat2.setFeatureDim(80);
++        OnlineRecognizerConfig cfg = new OnlineRecognizerConfig();
++        cfg.setFeatConfig(feat2);
++        cfg.setModelConfig(modelConfig);
++        cfg.setDecodingMethod("greedy_search");
++        cfg.setEnableEndpoint(true);
++        // 同 ensureOffline：模型在内部存储，AssetManager 必须为 null，否则 native 层致命退出
++        sOnline = new OnlineRecognizer((AssetManager) null, cfg);
++        sLoadedId = id; sLoadedStream = true; sLastUseMs = System.currentTimeMillis();
++    }
++
++    /**
++     * 加载前校验模型文件可读。
++     * sherpa-onnx 读文件失败会在 native 层直接 FATAL 退出（SIGABRT/exit），
++     * Java 的 try-catch 拦不住，表现为"松手瞬间输入法闪退"。
++     * 因此必须在进入 native 之前拦下来，抛普通 Java 异常交给上层提示。
++     */
++    private static void requireReadable(File f, String what) {
++        if (f == null || !f.isFile() || !f.canRead() || f.length() <= 0) {
++            throw new IllegalStateException("模型文件缺失或不可读: " + what
++                    + " (" + (f == null ? "null" : f.getAbsolutePath()) + ")");
++        }
++    }
++
++    /** 空闲卸载：由 TrimeService.onWindowHidden 或设置调用，传空闲分钟数（<=0 表示不卸载） */
++    public static synchronized void releaseIfIdle(int idleMinutes) {
++        if (idleMinutes <= 0) return;
++        if (sOffline == null && sOnline == null) return;
++        if (System.currentTimeMillis() - sLastUseMs < idleMinutes * 60_000L) return;
++        releaseAll();
++    }
++
++    public static synchronized void releaseAll() {
++        try { if (sOffline != null) sOffline.release(); } catch (Throwable ignored) {}
++        try { if (sOnline != null) sOnline.release(); } catch (Throwable ignored) {}
++        sOffline = null; sOnline = null; sLoadedId = null; sLoadedStream = false;
++    }
++
++    /** WAV byte[] -> float[]（16kHz/mono/PCM16），自动跳过 RIFF 头，兼容无头裸 PCM */
++    private static float[] wavToFloat(byte[] wav) {
++        if (wav == null || wav.length == 0) return new float[0];
++        int offset = 0;
++        if (wav.length >= 44 &&
++                wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F') {
++            // 简单解析 data chunk：从 12 开始遍历 chunk
++            int p = 12;
++            while (p + 8 <= wav.length) {
++                String fourcc = new String(wav, p, 4, java.nio.charset.StandardCharsets.US_ASCII);
++                int size = le32(wav, p + 4);
++                if ("data".equals(fourcc)) { offset = p + 8; break; }
++                p += 8 + size + (size & 1);
++            }
++            if (offset == 0) offset = 44;
++        }
++        int n = (wav.length - offset) / 2;
++        float[] out = new float[n];
++        for (int i = 0; i < n; i++) {
++            int lo = wav[offset + i * 2] & 0xff;
++            int hi = wav[offset + i * 2 + 1] & 0xff;
++            short s = (short) ((hi << 8) | lo);
++            out[i] = s / 32768.0f;
++        }
++        return out;
++    }
++
++    private static int le32(byte[] b, int p) {
++        return (b[p] & 0xff) | ((b[p + 1] & 0xff) << 8)
++                | ((b[p + 2] & 0xff) << 16) | ((b[p + 3] & 0xff) << 24);
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+new file mode 100644
+index 0000000..b948d52
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/speech/LocalModelManager.java
+@@ -0,0 +1,431 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * LocalModelManager.java — trime2 本地 ASR 模型管理器（sherpa-onnx）
++ *
++ * 职责：
++ *   1) 维护模型清单（SenseVoice / TeleSpeech-CTC / FireRed-CTC / X-ASR-流式）
++ *   2) 模型来源"本地优先"：先查用户手动放好的本地目录，没有才从 GitHub Releases 下载
++ *      - 本地目录：/sdcard/Download/sherpa_models/<id>/（文件夹或 spec.zip 同名 ZIP）
++ *                 或 <外部文件目录>/sherpa_models/<id>/
++ *      - ensure()：已就绪 → 本地导入 → 在线下载（断点续传，解压后"平铺"到私有目录）
++ *   3) 完整性校验（文件存在 + 最小体积），就绪检查，删除，占用统计
++ *   4) 模型不进 APK：全部放在 context.getFilesDir()/sherpa_models/<id>/
++ *
++ * 设计要点（参考 BiBi Keyboard 的 AsrLocalModelSpecs + ModelDownloadService）：
++ *   - APK 只带 sherpa-onnx 运行时（约 7MB/ABI），模型按需下载，避免包体爆炸。
++ *   - 下载用应用已有的 OkHttp 4.9.1；解压用 java.util.zip 原生 API，不新增依赖。
++ *   - 所有耗时操作在后台线程，回调统一回主线程。
++ */
++package com.osfans.trime.speech;
++
++import android.content.Context;
++import android.os.Environment;
++import android.os.Handler;
++import android.os.Looper;
++
++import com.osfans.trime.BuildConfig;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipInputStream;
++
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++import okhttp3.ResponseBody;
++
++public final class LocalModelManager {
++    private static final String TAG = "LocalAsr";
++
++    /** 模型 ZIP 下载地址前缀：改成你自己 GitHub Releases 的 models tag */
++    public static final String MODEL_BASE_URL =
++            "https://github.com/BryceWG/BiBi-Keyboard/releases/download/models/";
++
++    public static final class ModelSpec {
++        public final String id;          // 引擎 id，写进 recognition_service = "local:" + id
++        public final String label;       // 列表显示名
++        public final String zip;         // releases 上的 ZIP 文件名
++        public final long minBytes;      // 解压后 model.onnx 的最小合理体积，用于完整性校验
++        public final boolean streaming;  // 是否流式（Transducer）
++
++        ModelSpec(String id, String label, String zip, long minBytes, boolean streaming) {
++            this.id = id; this.label = label; this.zip = zip;
++            this.minBytes = minBytes; this.streaming = streaming;
++        }
++    }
++
++    /**
++     * 清单：只保留 SenseVoice int8（实测可用、中英日韩粤、体积/速度平衡）。
++     * 其余模型（TeleSpeech / FireRed / X-ASR 流式）实测下载后无法正常就绪或识别，
++     * 已从列表移除，避免用户点了却下载失败/识别报错。加载分支保留在 LocalAsrEngine，
++     * 日后若模型可用，在这里加回对应 ModelSpec 即可。
++     */
++    private static final List<ModelSpec> SPECS = Collections.unmodifiableList(Arrays.asList(
++            new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤）",
++                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false)
++    ));
++
++    public interface Callback {
++        void onSuccess(String message);
++        void onFailure(String message);
++        void onProgress(int percent);
++    }
++
++    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
++            .followRedirects(true).followSslRedirects(true).build();
++    private static final Handler MAIN = new Handler(Looper.getMainLooper());
++
++    /** 取消下载时统一用这个消息，UI 据此区分“用户取消”和“真失败” */
++    public static final String CANCELLED = "已取消";
++
++    /** 当前下载的取消标志与活动连接：取消时立即中断 socket 读取，不必等下一块数据 */
++    private static final java.util.concurrent.atomic.AtomicBoolean sCancelled =
++            new java.util.concurrent.atomic.AtomicBoolean(false);
++    private static volatile okhttp3.Call sActiveCall;
++    private static volatile String sActiveId;
++
++    /** 取消指定模型的下载（id 为空表示取消当前任务） */
++    public static void cancel(String id) {
++        if (id != null && sActiveId != null && !id.equals(sActiveId)) return;
++        sCancelled.set(true);
++        okhttp3.Call c = sActiveCall;
++        if (c != null) {
++            try { c.cancel(); } catch (Throwable ignored) { }
++        }
++    }
++
++    public static boolean isDownloading(String id) {
++        return sActiveId != null && (id == null || id.equals(sActiveId));
++    }
++
++    private LocalModelManager() {}
++
++    public static List<ModelSpec> specs() { return SPECS; }
++
++    public static ModelSpec find(String id) {
++        for (ModelSpec s : SPECS) if (s.id.equals(id)) return s;
++        return null;
++    }
++
++    /**
++     * 本地优先：按清单顺序返回第一个已下载就绪的模型 id；一个都没有则返回 null。
++     * 清单首项是 SenseVoice（准确率最高），所以"本地优先"默认挑它。
++     */
++    public static String firstReadyId(Context c) {
++        // ① 私有目录已就绪的
++        for (ModelSpec s : SPECS) if (isReady(c, s.id)) return s.id;
++        // ② 外部目录手动放好的（尚未导入，但初始化时会 ensure 导入）
++        for (ModelSpec s : SPECS) if (findLocalSource(c, s.id) != null) return s.id;
++        return null;
++    }
++
++    /** 模型根目录：filesDir/sherpa_models/<id>/model.onnx + tokens.txt */
++    public static File modelDir(Context c, String id) {
++        return new File(c.getFilesDir(), "sherpa_models" + File.separator + id);
++    }
++
++    public static File modelFile(Context c, String id) {
++        return new File(modelDir(c, id), "model.onnx");
++    }
++
++    public static File tokensFile(Context c, String id) {
++        return new File(modelDir(c, id), "tokens.txt");
++    }
++
++    /** 流式 Transducer 的三件套（若存在） */
++    public static File encoderFile(Context c, String id) {
++        return new File(modelDir(c, id), "encoder.onnx");
++    }
++    public static File decoderFile(Context c, String id) {
++        return new File(modelDir(c, id), "decoder.onnx");
++    }
++    public static File joinerFile(Context c, String id) {
++        return new File(modelDir(c, id), "joiner.onnx");
++    }
++
++    /** 就绪 = model.onnx 存在且大于阈值；流式还要三件套；tokens.txt 必须有 */
++    public static boolean isReady(Context c, String id) {
++        ModelSpec spec = find(id);
++        if (spec == null) return false;
++        File dir = modelDir(c, id);
++        if (!dir.isDirectory()) return false;
++        File tokens = tokensFile(c, id);
++        if (!tokens.isFile() || tokens.length() < 16) return false;
++        if (spec.streaming) {
++            return readyFile(encoderFile(c, id), spec.minBytes)
++                    && decoderFile(c, id).isFile()
++                    && joinerFile(c, id).isFile();
++        }
++        return readyFile(modelFile(c, id), spec.minBytes);
++    }
++
++    private static boolean readyFile(File f, long minBytes) {
++        return f.isFile() && f.length() >= minBytes;
++    }
++
++    public static String readySummary(Context c) {
++        StringBuilder sb = new StringBuilder();
++        for (ModelSpec s : SPECS) sb.append(s.id).append(isReady(c, s.id) ? "✓ " : "✗ ");
++        return sb.toString().trim();
++    }
++
++    /** 删除模型，释放空间 */
++    public static boolean delete(Context c, String id) {
++        File dir = modelDir(c, id);
++        return deleteRecursive(dir);
++    }
++
++    private static boolean deleteRecursive(File f) {
++        if (f == null || !f.exists()) return true;
++        if (f.isDirectory()) {
++            File[] kids = f.listFiles();
++            if (kids != null) for (File k : kids) if (!deleteRecursive(k)) return false;
++        }
++        return f.delete();
++    }
++
++    //=====================================================================
++    // r27.3：本地优先——先查用户手动放好的模型文件，没有才在线下载。
++    // 用户可把模型放在下列任一目录（ZIP 或已解压的文件夹均可）：
++    //   /sdcard/Download/sherpa_models/<id>/       （推荐，外部公共目录）
++    //   <filesDir>/sherpa_models/<id>/              （应用私有，导入目标）
++    // 也支持 spec.zip 同名 ZIP 直接放在 sherpa_models/ 根目录。
++    //=====================================================================
++
++    /** 外部候选目录：公共 Download/sherpa_models + 应用外部文件目录 */
++    private static File[] localSourceDirs(Context c) {
++        List<File> dirs = new ArrayList<>();
++        try {
++            File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
++            if (pub != null) dirs.add(new File(pub, "sherpa_models"));
++        } catch (Throwable ignored) { }
++        try {
++            File ext = c.getExternalFilesDir("sherpa_models");
++            if (ext != null) dirs.add(ext);
++        } catch (Throwable ignored) { }
++        return dirs.toArray(new File[0]);
++    }
++
++    /**
++     * 在本机候选目录里找已手动放好的模型源。
++     * 返回：① <dir>/<id>/ 文件夹（已解压，含 onnx+tokens）；② <dir>/<spec.zip> ZIP；找不到 null。
++     */
++    public static File findLocalSource(Context c, String id) {
++        ModelSpec spec = find(id);
++        if (spec == null) return null;
++        for (File dir : localSourceDirs(c)) {
++            if (!dir.isDirectory()) continue;
++            File folder = new File(dir, id);
++            if (folder.isDirectory() && looksLikeModel(folder, spec)) return folder;
++            File zip = new File(dir, spec.zip);
++            if (zip.isFile() && zip.length() > 1024) return zip;
++        }
++        return null;
++    }
++
++    /** 目录里是否含推理所需文件（onnx + tokens） */
++    private static boolean looksLikeModel(File dir, ModelSpec spec) {
++        File tokens = new File(dir, "tokens.txt");
++        if (!tokens.isFile() || tokens.length() < 16) return false;
++        if (spec.streaming) {
++            return new File(dir, "encoder.onnx").isFile()
++                    && new File(dir, "decoder.onnx").isFile()
++                    && new File(dir, "joiner.onnx").isFile();
++        }
++        return new File(dir, "model.onnx").isFile() && new File(dir, "model.onnx").length() >= spec.minBytes;
++    }
++
++    /**
++     * 确保模型就绪：① 私有目录已就绪→直接成功；② 本机有手动放好的模型→导入；
++     * ③ 都没有→在线下载。全部后台线程，回调主线程。
++     * 这是"本地优先"的核心入口，引擎初始化 / 用户下载时都走它。
++     */
++    public static void ensure(final Context c, final String id, final Callback cb) {
++        final ModelSpec spec = find(id);
++        if (spec == null) { fireFailure(cb, "未知模型: " + id); return; }
++        new Thread(() -> {
++            sCancelled.set(false);
++            sActiveId = id;
++            try {
++                // ① 已就绪
++                if (isReady(c, id)) {
++                    fireSuccess(cb, "模型已就绪: " + spec.label);
++                    return;
++                }
++                // ② 本机手动放好的：导入（文件夹直接复制，ZIP 解压）
++                File src = findLocalSource(c, id);
++                if (src != null) {
++                    fireProgress(cb, 30);
++                    File dst = modelDir(c, id);
++                    if (src.isDirectory()) {
++                        copyModelFiles(src, dst);
++                    } else {
++                        unzipFlat(src, dst, cb);
++                    }
++                    fireProgress(cb, 92);
++                    if (isReady(c, id)) {
++                        fireSuccess(cb, "已从本地目录导入: " + spec.label);
++                        return;
++                    }
++                    // 导入后仍不完整 → 清理残留，继续走在线下载（不单独报错，避免重复提示）
++                    deleteRecursive(dst);
++                }
++                // ③ 本地没有 / 不完整 → 在线下载
++                downloadSync(c, id, spec, cb);
++            } catch (Exception e) {
++                android.util.Log.w(TAG, "ensure " + id + " failed", e);
++                fireFailure(cb, sCancelled.get() ? CANCELLED : "本地导入失败: " + e.getMessage());
++            } finally {
++                if (id.equals(sActiveId)) sActiveId = null;
++                sActiveCall = null;
++            }
++        }, "asr-model-ensure-" + id).start();
++    }
++
++    /** 把已解压模型目录里的推理文件平铺复制到目标目录 */
++    private static void copyModelFiles(File src, File dst) throws IOException {
++        if (!dst.isDirectory() && !dst.mkdirs()) throw new IOException("无法创建目录: " + dst);
++        File[] kids = src.listFiles();
++        if (kids == null) return;
++        for (File f : kids) {
++            if (!f.isFile()) continue;
++            String out = flatName(f.getName().toLowerCase(Locale.ROOT));
++            if (out == null) continue;
++            try (InputStream in = new java.io.FileInputStream(f);
++                 FileOutputStream fos = new FileOutputStream(new File(dst, out))) {
++                byte[] buf = new byte[64 * 1024];
++                int n;
++                while ((n = in.read(buf)) != -1) fos.write(buf, 0, n);
++            }
++        }
++    }
++
++    /** 在线下载 + 解压 + 校验（供 ensure 在当前线程直接调用，不另起线程） */
++    private static void downloadSync(Context c, String id, ModelSpec spec, Callback cb) throws IOException {
++        File cache = new File(c.getCacheDir(), spec.zip);
++        downloadFile(spec.zip, cache, cb);
++        fireProgress(cb, 92);
++        unzipFlat(cache, modelDir(c, id), cb);
++        if (!isReady(c, id)) throw new IOException("解压后文件不完整，请重新下载");
++        fireSuccess(cb, "模型已安装: " + spec.label);
++    }
++
++    /** 下载 + 解压（后台线程），回调主线程。保留原入口；用户主动"下载"仍走在线。 */
++    public static void download(final Context c, final String id, final Callback cb) {
++        final ModelSpec spec = find(id);
++        if (spec == null) { fireFailure(cb, "未知模型: " + id); return; }
++        new Thread(() -> {
++            sCancelled.set(false);
++            sActiveId = id;
++            File cache = new File(c.getCacheDir(), spec.zip);
++            try {
++                downloadFile(spec.zip, cache, cb);
++                fireProgress(cb, 92);
++                unzipFlat(cache, modelDir(c, id), cb);
++                // 校验
++                if (!isReady(c, id)) {
++                    fireFailure(cb, "解压后文件不完整，请重新下载");
++                    return;
++                }
++                fireSuccess(cb, "模型已安装: " + spec.label);
++            } catch (Exception e) {
++                android.util.Log.w(TAG, "download " + id + " failed", e);
++                fireFailure(cb, sCancelled.get() ? CANCELLED : "下载失败: " + e.getMessage());
++            } finally {
++                // 不删 cache：保留已下载部分，取消/失败后重试可断点续传
++                if (id.equals(sActiveId)) sActiveId = null;
++                sActiveCall = null;
++            }
++        }, "asr-model-download-" + id).start();
++    }
++
++    private static void downloadFile(String name, File dest, Callback cb) throws IOException {
++        long existing = dest.isFile() ? dest.length() : 0L;
++        Request.Builder rb = new Request.Builder().url(MODEL_BASE_URL + name);
++        if (existing > 0) rb.header("Range", "bytes=" + existing + "-");
++        okhttp3.Call call = HTTP.newCall(rb.build());
++        sActiveCall = call;
++        try (Response resp = call.execute()) {
++            if (!resp.isSuccessful() && resp.code() != 206) {
++                if (resp.code() == 416) return; // 已完整下载
++                throw new IOException("HTTP " + resp.code());
++            }
++            boolean append = resp.code() == 206 && existing > 0;
++            ResponseBody body = resp.body();
++            if (body == null) throw new IOException("空响应");
++            long total = body.contentLength() + (append ? existing : 0);
++            try (InputStream in = body.byteStream();
++                 FileOutputStream out = new FileOutputStream(dest, append)) {
++                byte[] buf = new byte[64 * 1024];
++                long done = append ? existing : 0;
++                int n;
++                while ((n = in.read(buf)) != -1) {
++                    if (sCancelled.get()) throw new IOException(CANCELLED);
++                    out.write(buf, 0, n);
++                    done += n;
++                    if (total > 0) fireProgress(cb, (int) Math.min(90, done * 90 / total));
++                }
++                out.flush();
++            }
++        } finally {
++            if (sActiveCall == call) sActiveCall = null;
++        }
++    }
++
++    /**
++     * 把 ZIP 内的 model.onnx/tokens.txt/encoder/decoder/joiner "平铺"到目标目录，
++     * 屏蔽官方包里的目录层级差异（不同版本目录名不一样）。
++     */
++    private static void unzipFlat(File zipFile, File target, Callback cb) throws IOException {
++        if (!target.isDirectory() && !target.mkdirs()) throw new IOException("无法创建目录: " + target);
++        try (ZipInputStream zis = new ZipInputStream(new java.io.FileInputStream(zipFile))) {
++            ZipEntry e;
++            byte[] buf = new byte[64 * 1024];
++            while ((e = zis.getNextEntry()) != null) {
++                if (sCancelled.get()) throw new IOException(CANCELLED);
++                if (e.isDirectory()) continue;
++                String lower = e.getName().toLowerCase(Locale.ROOT);
++                String out = flatName(lower);
++                if (out == null) continue;
++                File dst = new File(target, out);
++                try (FileOutputStream fos = new FileOutputStream(dst)) {
++                    int n;
++                    while ((n = zis.read(buf)) != -1) fos.write(buf, 0, n);
++                }
++            }
++        }
++    }
++
++    /** 只保留推理需要的文件，统一重命名 */
++    private static String flatName(String entry) {
++        String base = entry.substring(entry.lastIndexOf('/') + 1);
++        if (base.equals("tokens.txt")) return "tokens.txt";
++        if (base.equals("model.int8.onnx") || base.equals("model.onnx") || base.equals("model.fp32.onnx"))
++            return "model.onnx";
++        if (base.contains("encoder") && base.endsWith(".onnx")) return "encoder.onnx";
++        if (base.contains("decoder") && base.endsWith(".onnx")) return "decoder.onnx";
++        if (base.contains("joiner") && base.endsWith(".onnx")) return "joiner.onnx";
++        return null;
++    }
++
++    private static void fireProgress(Callback cb, int p) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onProgress(p); } catch (Throwable ignored) {} });
++    }
++    private static void fireSuccess(Callback cb, String m) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onSuccess(m); } catch (Throwable ignored) {} });
++    }
++    private static void fireFailure(Callback cb, String m) {
++        if (cb == null) return;
++        MAIN.post(() -> { try { cb.onFailure(m); } catch (Throwable ignored) {} });
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+new file mode 100644
+index 0000000..b31ad75
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+@@ -0,0 +1,295 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ * SilenceGate.java — 轻量能量 VAD（不依赖额外模型、不联网）
++ *
++ * 三个用途：
++ *   1) 录音中实时判停：说完话静音超过设定时长（默认 1.5s）自动结束录音；
++ *   2) 识别前裁剪：去掉整段音频首尾的静音，只把有效语音送进 sherpa-onnx，
++ *      减少静音段的幻觉输出；
++ *   3) 空录音判定：整段没有足够时长的有效语音 → 视为"没听到"，不发识别。
++ *
++ * 音频约定：16kHz / 单声道 / PCM16。
++ * 阈值策略：以帧 RMS 为特征，底噪取整段能量的低分位（或实时缓慢跟踪），
++ * 判定阈值 = max(底噪 × 2.4, 下限)，并加上限，避免把持续噪声当成语音。
++ */
++package com.osfans.trime.speech;
++
++/** 能量型静音检测器 */
++public final class SilenceGate {
++
++    public static final int SAMPLE_RATE = 16000;
++    /** 分析帧长：20ms */
++    public static final int FRAME_MS = 20;
++    public static final int FRAME_SAMPLES = SAMPLE_RATE / 1000 * FRAME_MS; // 320
++    /** 有效语音最短时长，短于此视为没听到 */
++    public static final int MIN_SPEECH_MS = 180;
++
++    private static final double MIN_RMS = 0.0035;  // ≈ -49 dBFS，小声/远场说话的常见电平
++    /** 已经在说话时的维持门槛：比进入门槛低一大截，字与字之间的换气不再算静音 */
++    private static final double HOLD_RMS = 0.0022; // ≈ -53 dBFS
++    private static final double MAX_RMS = 0.060;
++    private static final double NOISE_RATIO = 3.0;
++    /** 宽松判定时，整段峰值低于此值就认为确实没说话 */
++    private static final double MIN_AUDIBLE_RMS = 0.004;
++    /** 底噪跟踪上限：环境再吵也不能把进入门槛抬到听不见小声说话的程度 */
++    private static final double MAX_NOISE_FLOOR = 0.0030;
++    /**
++     * 启动宽限：开始录音时会顺带录到"开始"提示音、按键声和手指摩擦声，
++     * 这些声音足够响，会立刻把 started 置真、提前开始静音倒计时，
++     * 用户还没开口就被判成"说完静音"而结束。宽限期内的帧不参与判停。
++     */
++    private static final int STARTUP_GRACE_MS = 350;
++    /** 连续这么久的语音才算"开始说话"，避免单帧噪声尖峰启动倒计时 */
++    private static final int VOICE_CONFIRM_MS = 60;
++    /** 至少说过这么久的语音才允许"静音自动结束"，防止一声响动就进倒计时 */
++    private static final int MIN_VOICED_FOR_STOP_MS = 240;
++    /** 一直没开口时的兜底时长，避免误触后无限录音 */
++    private static final int NO_SPEECH_LIMIT_MS = 8000;
++
++    private final int silenceTimeoutMs;
++    private final boolean realtime;
++
++    private double noiseFloor = 0.0015;
++    private int silenceMs;
++    private int voicedMs;
++    private int totalMs;
++    /** 连续语音时长，未达 VOICE_CONFIRM_MS 前不算 started */
++    private int voiceRunMs;
++    private boolean started;
++
++    /**
++     * @param silenceTimeoutMs 说话后静音多久自动结束；<=0 表示不判停
++     * @param realtime         实时模式（录音中）；false 仅用于统计
++     */
++    public SilenceGate(int silenceTimeoutMs, boolean realtime) {
++        this.silenceTimeoutMs = silenceTimeoutMs;
++        this.realtime = realtime;
++    }
++
++    /**
++     * 实时模式喂一段 PCM。
++     *
++     * @return true 表示应结束录音（静音超时，或一直没开口超过兜底时长）
++     */
++    public boolean feed(short[] pcm, int length) {
++        if (pcm == null || length <= 0) return false;
++        int limit = Math.min(length, pcm.length);
++        int frames = limit / FRAME_SAMPLES;
++        for (int f = 0; f < frames; f++) {
++            double rms = rmsOfShort(pcm, f * FRAME_SAMPLES, FRAME_SAMPLES);
++            if (step(rms, FRAME_MS)) return true;
++        }
++        return false;
++    }
++
++    /** 累计到当前是否已经"说过话" */
++    public boolean hasSpeech() {
++        return voicedMs >= MIN_SPEECH_MS;
++    }
++
++    public int getVoicedMs() {
++        return voicedMs;
++    }
++
++    /** 已累计的静音时长（毫秒），用于结束前的日志与判定 */
++    public int getSilenceMs() {
++        return silenceMs;
++    }
++
++    /**
++     * 静音倒计时剩余毫秒：时限 - 已静音时长。
++     * 还没开口（silenceMs 一直为 0）时返回满值，界面上数字正好显示"总时长"。
++     * 配置为不判停（silenceTimeoutMs <= 0）时返回 -1，表示没有倒计时。
++     */
++    public int getRemainMs() {
++        if (silenceTimeoutMs <= 0) return -1;
++        int r = silenceTimeoutMs - silenceMs;
++        return r < 0 ? 0 : r;
++    }
++
++    /** 当前生效的门槛，便于把判停过程打到日志里复现问题 */
++    public double getThreshold() {
++        return started ? holdThreshold() : enterThreshold();
++    }
++
++    public double getNoiseFloor() {
++        return noiseFloor;
++    }
++
++    public boolean isStarted() {
++        return started;
++    }
++
++    private boolean step(double rms, int ms) {
++        totalMs += ms;
++
++        // 启动宽限：提示音/按键声会被一起录进来，这段时间既不算语音也不算静音，
++        // 只顺手把底噪往低处带一点。
++        if (realtime && totalMs <= STARTUP_GRACE_MS) {
++            if (rms < noiseFloor) noiseFloor = Math.max(MIN_RMS * 0.3, rms);
++            return false;
++        }
++
++        // 双门槛（滞回）：开口用高门槛，已经在说时用低门槛维持，
++        // 这样说话中间的短停顿不会被误判成静音，静音倒计时才不会被"偷跑"。
++        boolean voice = rms >= (started ? holdThreshold() : enterThreshold());
++
++        if (voice) {
++            voicedMs += ms;
++            voiceRunMs += ms;
++            silenceMs = 0;
++            if (!started && voiceRunMs >= VOICE_CONFIRM_MS) started = true;
++        } else {
++            voiceRunMs = 0;
++            // 底噪慢升快降：说话间隙的气流声若把底噪抬上去，门槛会跟着涨，
++            // 结果是越说越容易判成静音（正反馈），所以向上只允许极小步长。
++            double target = Math.min(rms, MAX_NOISE_FLOOR);
++            if (target < noiseFloor) {
++                noiseFloor += (target - noiseFloor) * 0.05;
++            } else {
++                noiseFloor += (target - noiseFloor) * 0.002;
++            }
++            if (started) silenceMs += ms;
++        }
++
++        if (!realtime) return false;
++        if (silenceTimeoutMs > 0 && started && voicedMs >= MIN_VOICED_FOR_STOP_MS
++                && silenceMs >= silenceTimeoutMs) return true;
++        return !started && totalMs >= NO_SPEECH_LIMIT_MS;
++    }
++
++    /** 进入语音的门槛 */
++    private double enterThreshold() {
++        return Math.min(MAX_RMS, Math.max(noiseFloor * NOISE_RATIO, MIN_RMS));
++    }
++
++    /** 维持语音的门槛：不低于 HOLD_RMS，也不超过进入门槛 */
++    private double holdThreshold() {
++        double enter = enterThreshold();
++        return Math.min(enter, Math.max(HOLD_RMS, enter * 0.55));
++    }
++
++    /**
++     * 判断一段 PCM16LE 录音里是否真的有人说话。
++     *
++     * <p>纯静音、稳定的环境噪声（空调、风扇、键盘底噪）都返回 false。用来在送识别前
++     * 拦掉"按住没说话"：SenseVoice / Whisper 这类模型在静音输入上会幻觉出
++     * "Yeah."、"Thank you." 之类的短句，直接上屏很莫名其妙。
++     *
++     * <p>与 {@link #speechBounds(float[])} 的区别：这里<b>不做</b> peak*0.2 的宽松回退。
++     * 那个回退是为了保住小声说话，但对稳定噪声会把整段噪声判成语音。
++     *
++     * @param pcm PCM16LE，16kHz 单声道
++     */
++    public static boolean hasSpeechPcm16(byte[] pcm) {
++        if (pcm == null) return false;
++        int frames = pcm.length / 2 / FRAME_SAMPLES;
++        // 不到 120ms 的录音不可能是完整一句话，直接当没说话
++        if (frames * FRAME_MS < 120) return false;
++
++        double[] rms = new double[frames];
++        for (int i = 0; i < frames; i++) {
++            rms[i] = rmsOfShortLE(pcm, i * FRAME_SAMPLES, FRAME_SAMPLES);
++        }
++        double[] sorted = rms.clone();
++        java.util.Arrays.sort(sorted);
++        // 底噪取 20 分位：正常说话时停顿/换气占多数，这个值接近真实底噪
++        double noise = sorted[Math.max(0, (int) (frames * 0.2) - 1)];
++        double threshold = Math.min(MAX_RMS, Math.max(noise * 2.5, MIN_RMS));
++
++        int voiced = 0, run = 0, best = 0;
++        for (int i = 0; i < frames; i++) {
++            if (rms[i] >= threshold) {
++                voiced++;
++                run++;
++                if (run > best) best = run;
++            } else {
++                run = 0;
++            }
++        }
++        // 累计够 120ms，且有一段连续 40ms 以上：排除单帧的咔哒、碰麦声
++        return voiced * FRAME_MS >= 120 && best * FRAME_MS >= 40;
++    }
++
++    private static double rmsOfShortLE(byte[] pcm, int offset, int length) {
++        double sum = 0;
++        for (int i = 0; i < length; i++) {
++            int idx = (offset + i) * 2;
++            short v = (short) ((pcm[idx] & 0xff) | ((pcm[idx + 1] & 0xff) << 8));
++            double x = v / 32768.0;
++            sum += x * x;
++        }
++        return Math.sqrt(sum / length);
++    }
++
++    /**
++     * 计算整段音频的有效语音区间。
++     *
++     * @param samples -1..1 的浮点采样
++     * @return {startSample, endSample}；没有足够语音时返回 null
++     */
++    public static int[] speechBounds(float[] samples) {
++        if (samples == null || samples.length < FRAME_SAMPLES * 2) return null;
++        int n = samples.length;
++        int frames = n / FRAME_SAMPLES;
++        double[] rms = new double[frames];
++        for (int i = 0; i < frames; i++) {
++            rms[i] = rmsOfFloat(samples, i * FRAME_SAMPLES, FRAME_SAMPLES);
++        }
++        // 底噪取能量的低分位，比平均值更抗"整段都在说话"的场景
++        double[] sorted = rms.clone();
++        java.util.Arrays.sort(sorted);
++        double noise = sorted[Math.max(0, (int) (frames * 0.2) - 1)];
++        double threshold = Math.min(MAX_RMS, Math.max(noise * NOISE_RATIO, MIN_RMS));
++
++        int[] span = scan(rms, threshold);
++        if (span == null) {
++            // 小声 / 离麦克风远：绝对阈值会把整段判成静音，
++            // 这时改用相对峰值的宽松阈值再找一次，避免直接丢掉有效语音。
++            double peak = sorted[frames - 1];
++            if (peak < MIN_AUDIBLE_RMS) return null;
++            double relaxed = Math.min(MAX_RMS, Math.max(peak * 0.20, MIN_AUDIBLE_RMS));
++            span = scan(rms, relaxed);
++        }
++        if (span == null) return null;
++
++        int pad = 6; // 前后各留 120ms，避免把字头字尾削掉
++        int start = Math.max(0, (span[0] - pad) * FRAME_SAMPLES);
++        int end = Math.min(n, (span[1] + 1 + pad) * FRAME_SAMPLES);
++        return new int[]{start, end};
++    }
++
++    /** 按给定阈值扫出第一帧和最后一帧语音；有效语音不足 MIN_SPEECH_MS 返回 null */
++    private static int[] scan(double[] rms, double threshold) {
++        int first = -1;
++        int last = -1;
++        int voicedFrames = 0;
++        for (int i = 0; i < rms.length; i++) {
++            if (rms[i] >= threshold) {
++                if (first < 0) first = i;
++                last = i;
++                voicedFrames++;
++            }
++        }
++        if (first < 0 || voicedFrames * FRAME_MS < MIN_SPEECH_MS) return null;
++        return new int[]{first, last};
++    }
++
++    private static double rmsOfShort(short[] x, int offset, int length) {
++        double sum = 0;
++        for (int i = 0; i < length; i++) {
++            double v = x[offset + i] / 32768.0;
++            sum += v * v;
++        }
++        return Math.sqrt(sum / length);
++    }
++
++    private static double rmsOfFloat(float[] x, int offset, int length) {
++        double sum = 0;
++        for (int i = 0; i < length; i++) {
++            double v = x[offset + i];
++            sum += v * v;
++        }
++        return Math.sqrt(sum / length);
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+index e27dcb2..d60dcae 100644
+--- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
++++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+@@ -5,11 +5,15 @@ import android.content.pm.PackageManager;
+ import android.media.AudioFormat;
+ import android.media.AudioRecord;
+ import android.media.MediaRecorder;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
+ import android.util.Log;
+ 
+ import androidx.core.app.ActivityCompat;
+ 
+ import com.androlua.LuaApplication;
++import com.osfans.trime.speech.SilenceGate;
+ 
+ import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+@@ -20,8 +24,10 @@ public class AudioRecorderHelper {
+ 
+     private static final String TAG = "AudioRecorderHelper";
+ 
+-    private AudioRecord audioRecord;
+-    private boolean isRecording;
++    private volatile AudioRecord audioRecord;
++    private volatile boolean isRecording;
++    /** 是否真正开始过录音（区分"从未开始"和"录音线程已自行结束"） */
++    private volatile boolean started;
+ 
+     private final int sampleRate = 16000;
+     private final int channelConfig = AudioFormat.CHANNEL_IN_MONO;
+@@ -29,9 +35,47 @@ public class AudioRecorderHelper {
+ 
+     private int bufferSize;
+     private ByteArrayOutputStream outputStream;
+-    private Thread recordThread;
++    private volatile Thread recordThread;
++
++    /** 说完话静音多久自动结束（毫秒）；<=0 关闭。每次 startRecord 前由调用方刷新 */
++    private volatile int silenceTimeoutMs;
++    /** 单次录音最长时长（毫秒）；<=0 不限制。点击式抬手不停时的安全网 */
++    private final int maxDurationMs;
++    /** 静音自动结束时回调（回到主线程） */
++    private volatile Runnable onSilenceStop;
++    /**
++     * 最近一次录音里是否真的有人说话（整段能量分析，增益后判定）。
++     * 纯静音 / 稳定环境噪声为 false —— 调用方据此跳过识别，
++     * 避免 SenseVoice 之类在静音上幻觉出 "Yeah."。
++     */
++    private volatile boolean lastHadSpeech;
++
++    /**
++     * 录音过程中的状态回调（r27.223）：把"是否已开口 + 静音倒计时剩余毫秒"交给界面，
++     * 用于在浮动提示里画倒计时数字。回调已切到主线程，直接操作 View 即可。
++     */
++    public interface StatusListener {
++        void onStatus(boolean started, int remainMs);
++    }
++
++    private volatile StatusListener statusListener;
++    private final Handler mainHandler = new Handler(Looper.getMainLooper());
++
++    public void setOnStatus(StatusListener l) {
++        this.statusListener = l;
++    }
+ 
+     public AudioRecorderHelper() {
++        this(0, 0);
++    }
++
++    public AudioRecorderHelper(int silenceTimeoutMs) {
++        this(silenceTimeoutMs, 0);
++    }
++
++    public AudioRecorderHelper(int silenceTimeoutMs, int maxDurationMs) {
++        this.silenceTimeoutMs = silenceTimeoutMs;
++        this.maxDurationMs = maxDurationMs;
+         // 获取最小缓冲区大小
+         int minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat);
+         if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
+@@ -58,6 +102,20 @@ public class AudioRecorderHelper {
+         }
+     }
+ 
++    /** 设置静音自动结束回调（在主线程执行） */
++    public void setOnSilenceStop(Runnable r) {
++        this.onSilenceStop = r;
++    }
++
++    /**
++     * 刷新静音判停时长。
++     * 之前这个值在构造时就被 final 固定，用户在设置里改成 3 秒后仍按 1.5 秒结束，
++     * 表现为"没到设定的静音时间就结束了"。现在每次录音前重新读一次。
++     */
++    public void setSilenceTimeoutMs(int ms) {
++        this.silenceTimeoutMs = ms;
++    }
++
+     /**
+      * 开始录音
+      */
+@@ -72,10 +130,12 @@ public class AudioRecorderHelper {
+         }
+ 
+         outputStream = new ByteArrayOutputStream();
++        lastHadSpeech = false;
+ 
+         try {
+             audioRecord.startRecording();
+             isRecording = true;
++            started = true;
+         } catch (Exception e) {
+             e.printStackTrace();
+             isRecording = false;
+@@ -85,9 +145,31 @@ public class AudioRecorderHelper {
+         recordThread = new Thread(() -> {
+             // 使用 short 数组读取 16bit 音频，避免字节对齐问题引起的爆音
+             short[] shortBuffer = new short[bufferSize / 2];
++            // 实时静音判停：说完静音超过设定时长就自己收尾，不必等用户松手
++            final int silenceMs = silenceTimeoutMs;
++            SilenceGate gate = silenceMs > 0 ? new SilenceGate(silenceMs, true) : null;
++            if (gate != null) Log.i(TAG, "静音判停开启：" + silenceMs + "ms");
++            long totalSamples = 0;
++            long lastStatusAt = 0;
+ 
+             while (isRecording) {
+-                int readSize = audioRecord.read(shortBuffer, 0, shortBuffer.length);
++                // 每轮取一次局部引用：release()/cancelRecording() 可能在主线程把字段置空，
++                // 直接读字段会在 read 前抛 NPE（安卓 9 隐藏键盘时的高发路径）。
++                AudioRecord ar = audioRecord;
++                if (ar == null) break;
++                int readSize;
++                try {
++                    readSize = ar.read(shortBuffer, 0, shortBuffer.length);
++                } catch (Throwable t) {
++                    Log.w(TAG, "AudioRecord.read 异常，结束录音线程", t);
++                    break;
++                }
++                // ERROR_INVALID_OPERATION(-3) / ERROR_DEAD_OBJECT(-6) 等负值：设备已不可用。
++                // 不 break 的话循环会空转，主线程 join 时表现为卡死 / ANR。
++                if (readSize < 0) {
++                    Log.w(TAG, "AudioRecord.read 返回错误 " + readSize + "，结束录音线程");
++                    break;
++                }
+                 if (readSize > 0) {
+                     // 将 short 转换为 byte 写入（小端序）
+                     byte[] bData = shortsToBytes(shortBuffer, readSize);
+@@ -96,6 +178,44 @@ public class AudioRecorderHelper {
+                     } catch (Exception e) {
+                         e.printStackTrace();
+                     }
++                    totalSamples += readSize;
++                    if (maxDurationMs > 0
++                            && totalSamples * 1000L >= (long) sampleRate * maxDurationMs) {
++                        Log.i(TAG, "达到最长录音时长 " + maxDurationMs + "ms，自动结束");
++                        isRecording = false;
++                        final Runnable cb = onSilenceStop;
++                        if (cb != null) {
++                            new Handler(Looper.getMainLooper()).post(cb);
++                        }
++                        break;
++                    }
++                    if (gate != null) {
++                        boolean stopNow = gate.feed(shortBuffer, readSize);
++                        // 倒计时数字：约每 30ms 推一次（一帧一次左右），数字以 100ms 为单位变化（1500ms 显示 15）
++                        long now = SystemClock.uptimeMillis();
++                        if (now - lastStatusAt >= 30) {
++                            lastStatusAt = now;
++                            final StatusListener sl = statusListener;
++                            if (sl != null) {
++                                final boolean st = gate.isStarted();
++                                final int rem = gate.getRemainMs();
++                                mainHandler.post(() -> sl.onStatus(st, rem));
++                            }
++                        }
++                        if (stopNow) {
++                            Log.i(TAG, "静音超时，自动结束录音（说话 " + gate.getVoicedMs()
++                                    + "ms，静音 " + gate.getSilenceMs()
++                                    + "ms，门槛 " + String.format(java.util.Locale.US, "%.4f", gate.getThreshold())
++                                    + "，底噪 " + String.format(java.util.Locale.US, "%.4f", gate.getNoiseFloor())
++                                    + "）");
++                            isRecording = false;
++                            final Runnable cb = onSilenceStop;
++                            if (cb != null) {
++                                new Handler(Looper.getMainLooper()).post(cb);
++                            }
++                            break;
++                        }
++                    }
+                 }
+             }
+         });
+@@ -103,34 +223,58 @@ public class AudioRecorderHelper {
+         recordThread.start();
+     }
+ 
++    /** 最近一次录音是否包含有效语音（stopRecord 后有效） */
++    public boolean lastHadSpeech() {
++        return lastHadSpeech;
++    }
++
+     /**
+      * 停止录音
+      * @return WAV格式音频数据
+      */
+     public byte[] stopRecord() {
+-        if (!isRecording) {
++        // 用 started 而不是 isRecording 判断：静音判停会先把 isRecording 置 false，
++        // 若这里直接返回空数组，自动结束时这段录音就全丢了。
++        if (!started) {
+             return new byte[0];
+         }
+-
++        started = false;
+         isRecording = false;
+ 
++        // 先 stop() 让阻塞在 read() 里的线程立刻返回，再 join，且必须有超时：
++        // 主线程（松手 onUp）里无限 join 会直接把输入法拖成 ANR。
++        AudioRecord ar = audioRecord;
+         try {
+-            if (recordThread != null) {
+-                recordThread.join();
++            if (ar != null && ar.getState() == AudioRecord.STATE_INITIALIZED) {
++                ar.stop();
+             }
+-        } catch (InterruptedException e) {
+-            e.printStackTrace();
++        } catch (Throwable ignored) {
+         }
+ 
+-        try {
+-            if (audioRecord != null && audioRecord.getState() == AudioRecord.STATE_INITIALIZED) {
+-                audioRecord.stop();
++        Thread t = recordThread;
++        recordThread = null;
++        if (t != null && t != Thread.currentThread()) {
++            try {
++                t.join(500);
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
+             }
+-        } catch (Exception e) {
+-            e.printStackTrace();
+         }
+ 
+-        byte[] audioData = outputStream.toByteArray();
++        byte[] audioData;
++        if (outputStream == null) {
++            // startRecord 因权限/初始化失败提前 return 时 outputStream 未创建
++            return new byte[0];
++        }
++        audioData = outputStream.toByteArray();
++        // 小声说话时原始电平常常只有峰值的 1/10，先做一次限幅增益，
++        // 本地 VAD 和云端模型拿到的信号都会更接近正常音量。
++        audioData = applyAutoGain(audioData);
++        // 整段能量分析：增益后仍没有 120ms 以上的有效语音，就认为没说话。
++        // 放在增益之后，判定阈值随底噪自适应，小声说话也不受影响。
++        lastHadSpeech = SilenceGate.hasSpeechPcm16(audioData);
++        Log.i(TAG, "有效语音判定：" + lastHadSpeech
++                + "（" + audioData.length / 32 + "ms）");
+ 
+         try {
+             outputStream.close();
+@@ -138,7 +282,9 @@ public class AudioRecorderHelper {
+             e.printStackTrace();
+         }
+ 
+-        return pcmToWav(audioData, sampleRate, channelConfig == AudioFormat.CHANNEL_IN_MONO ? 1 : 2, 16);
++        byte[] wav = pcmToWav(audioData, sampleRate, channelConfig == AudioFormat.CHANNEL_IN_MONO ? 1 : 2, 16);
++        // pcmToWav 异常时绝不返回 null（调用方主线程直接读 length，null 会崩输入法）
++        return wav == null ? new byte[0] : wav;
+     }
+ 
+     /**
+@@ -146,14 +292,78 @@ public class AudioRecorderHelper {
+      */
+     public void release() {
+         isRecording = false;
+-        if (audioRecord != null) {
++        started = false;
++        onSilenceStop = null;
++        AudioRecord ar = audioRecord;
++        audioRecord = null;
++        try {
++            if (ar != null && ar.getState() == AudioRecord.STATE_INITIALIZED) {
++                ar.stop();
++            }
++        } catch (Throwable ignored) {
++        }
++        Thread t = recordThread;
++        recordThread = null;
++        if (t != null && t != Thread.currentThread()) {
+             try {
+-                audioRecord.release();
+-            } catch (Exception e) {
+-                e.printStackTrace();
++                t.join(500);
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
+             }
+-            audioRecord = null;
+         }
++        if (ar != null) {
++            try {
++                ar.release();
++            } catch (Throwable ignored) {
++            }
++        }
++    }
++
++    /**
++     * 非阻塞取消：只置标志并中断 AudioRecord，不 join、不回收。
++     * 供 UI 线程（隐藏键盘）调用，避免主线程等待录音线程。
++     */
++    public void cancelRecording() {
++        isRecording = false;
++        started = false;
++        AudioRecord ar = audioRecord;
++        if (ar != null) {
++            try {
++                if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
++                    ar.stop();
++                }
++            } catch (Throwable ignored) {
++            }
++        }
++    }
++
++    /**
++     * 峰值归一化：把偏小的录音拉到 -3 dBFS 附近，最多放大 4 倍（+12 dB）。
++     * 只处理 PCM16LE；已经够响、或几乎无声（峰值 < 300）时原样返回，避免放大底噪。
++     */
++    private static byte[] applyAutoGain(byte[] pcm) {
++        if (pcm == null || pcm.length < 4) return pcm;
++        int peak = 0;
++        for (int i = 0; i + 1 < pcm.length; i += 2) {
++            short v = (short) ((pcm[i] & 0xff) | ((pcm[i + 1] & 0xff) << 8));
++            int a = v < 0 ? -v : v;
++            if (a > peak) peak = a;
++        }
++        if (peak < 300) return pcm;
++        double target = 0.7 * 32768;          // ≈ -3 dBFS
++        double gain = target / peak;
++        if (gain <= 1.05) return pcm;
++        if (gain > 4.0) gain = 4.0;
++        byte[] out = new byte[pcm.length];
++        for (int i = 0; i + 1 < pcm.length; i += 2) {
++            short v = (short) ((pcm[i] & 0xff) | ((pcm[i + 1] & 0xff) << 8));
++            int s = (int) Math.round(v * gain);
++            if (s > 32767) s = 32767;
++            if (s < -32768) s = -32768;
++            out[i] = (byte) (s & 0xff);
++            out[i + 1] = (byte) ((s >> 8) & 0xff);
++        }
++        return out;
+     }
+ 
+     private byte[] shortsToBytes(short[] shorts, int length) {
+@@ -192,7 +402,8 @@ public class AudioRecorderHelper {
+         } catch (Exception e) {
+             e.printStackTrace();
+         }
+-        return null;
++        // 保持"永不返回 null"的契约：失败时给空数组，避免调用方空指针崩溃
++        return new byte[0];
+     }
+ 
+     private static void writeInt(ByteArrayOutputStream out, int value) throws IOException {
