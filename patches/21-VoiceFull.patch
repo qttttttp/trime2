@@ -323,7 +323,7 @@ index abac07a..d96e0d6 100644
              }
          });
 diff --git a/app/src/main/java/com/osfans/trime/Speech.java b/app/src/main/java/com/osfans/trime/Speech.java
-index 579209d..644ac9e 100644
+index 579209d..4ca832f 100644
 --- a/app/src/main/java/com/osfans/trime/Speech.java
 +++ b/app/src/main/java/com/osfans/trime/Speech.java
 @@ -25,7 +25,6 @@ import android.content.Intent;
@@ -638,7 +638,7 @@ index 579209d..644ac9e 100644
          if (vSpeech != null)
              vSpeech.cancel();
          if (speech != null)
-@@ -396,62 +501,95 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -396,62 +501,105 @@ class Speech implements RecognitionListener, RecognizerListener {
      }
  
      public void stop() {
@@ -686,6 +686,24 @@ index 579209d..644ac9e 100644
 -                    state = STATE_ERROR;
 -                    playSound(mSoundError);
 -                    alert(e.getMessage() == null ? "语音识别失败" : e.getMessage());
++                // 按住没说话：整段没有 120ms 以上的有效语音，直接不发识别请求。
++                // 否则 SenseVoice / Whisper 会在纯静音上幻觉出 "Yeah."、"Thank you."
++                // 这类短句并直接上屏。
++                if (!mAudioRecorderHelper.lastHadSpeech()) {
++                    Log.w(TAG, "整段无有效语音，跳过识别");
++                    alert("没听到声音，请再说一次");
++                    feedback();
++                    state = STATE_CANCEL;
++                    return;
+                 }
+-            };
+-            // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
+-            // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
+-            if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
+-                Log.i(TAG, "录音转写: " + bs.length + "B");
+-                mAsrClient.transcribeAudio(bs, cb);
+-            } else if (mAsrClient != null) {
+-                mAsrClient.recognizeAudio(bs, cb);
 +                final int wavLen = bs.length;
 +                final int sid = mSession;
 +                AiClient.AiCallback cb = new AiClient.AiCallback() {
@@ -726,15 +744,7 @@ index 579209d..644ac9e 100644
 +                    mAsrClient.transcribeAudio(bs, cb);
 +                } else if (mAsrClient != null) {
 +                    mAsrClient.recognizeAudio(bs, cb);
-                 }
--            };
--            // 专用 ASR 模型(SenseVoice / whisper / ASR)走 multipart 转写,
--            // 免费且不受 10 秒限制;多模态理解模型仍走 chat/completions。
--            if (mAsrClient != null && mAsrClient.isTranscribeMode()) {
--                Log.i(TAG, "录音转写: " + bs.length + "B");
--                mAsrClient.transcribeAudio(bs, cb);
--            } else if (mAsrClient != null) {
--                mAsrClient.recognizeAudio(bs, cb);
++                }
 +                return;
              }
 -            return;
@@ -777,7 +787,7 @@ index 579209d..644ac9e 100644
          try {
              if (vSpeech != null) vSpeech.cancel();
          } catch (Throwable ignored) { }
-@@ -480,7 +618,8 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -480,7 +628,8 @@ class Speech implements RecognitionListener, RecognizerListener {
          try {
              state = STATE_END;
              Log.i(TAG, "onEndOfSpeech");
@@ -787,7 +797,7 @@ index 579209d..644ac9e 100644
          } catch (Throwable e) {
              Log.w(TAG, "onEndOfSpeech failed", e);
          }
-@@ -496,13 +635,13 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -496,13 +645,13 @@ class Speech implements RecognitionListener, RecognizerListener {
                  // 权限其实有:系统识别服务首次绑定时的偶发误报,识别通常照常进行,
                  // 弹「权限不足」反而误导,这里只记日志。
                  if (hasAudioPermission()) return;
@@ -804,7 +814,7 @@ index 579209d..644ac9e 100644
          } catch (Throwable e) {
              Log.w(TAG, "onError failed", e);
          }
-@@ -524,7 +663,9 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -524,7 +673,9 @@ class Speech implements RecognitionListener, RecognizerListener {
              state = STATE_READY;
              Log.i(TAG, "onReadyForSpeech");
              //alert("开始说话：");
@@ -815,7 +825,7 @@ index 579209d..644ac9e 100644
              vibrate();
          } catch (Throwable e) {
              Log.w(TAG, "onReadyForSpeech failed", e);
-@@ -537,7 +678,6 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -537,7 +688,6 @@ class Speech implements RecognitionListener, RecognizerListener {
              if (speech == null)
                  return;
              //stop();
@@ -823,7 +833,7 @@ index 579209d..644ac9e 100644
              state = STATE_DONE;
              //Log.i(TAG, "onResults"+results);
              if (TrimeService.getInstance() == null) return;
-@@ -624,7 +764,6 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -624,7 +774,6 @@ class Speech implements RecognitionListener, RecognizerListener {
              if (vSpeech == null && speech == null)
                  return;
              //stop();
@@ -831,7 +841,7 @@ index 579209d..644ac9e 100644
              state = STATE_DONE;
              if (TrimeService.getInstance() == null) return;
              boolean s2t2 = Function.getPref(context).getBoolean("voice_input_s2t", false);
-@@ -640,7 +779,7 @@ class Speech implements RecognitionListener, RecognizerListener {
+@@ -640,7 +789,7 @@ class Speech implements RecognitionListener, RecognizerListener {
          try {
              state = STATE_ERROR;
              alert(msg);
@@ -2291,10 +2301,10 @@ index 0000000..b948d52
 +}
 diff --git a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
 new file mode 100644
-index 0000000..59b8c4d
+index 0000000..b31ad75
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,295 @@
 +/*
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + * SilenceGate.java — 轻量能量 VAD（不依赖额外模型、不联网）
@@ -2467,6 +2477,59 @@ index 0000000..59b8c4d
 +    }
 +
 +    /**
++     * 判断一段 PCM16LE 录音里是否真的有人说话。
++     *
++     * <p>纯静音、稳定的环境噪声（空调、风扇、键盘底噪）都返回 false。用来在送识别前
++     * 拦掉"按住没说话"：SenseVoice / Whisper 这类模型在静音输入上会幻觉出
++     * "Yeah."、"Thank you." 之类的短句，直接上屏很莫名其妙。
++     *
++     * <p>与 {@link #speechBounds(float[])} 的区别：这里<b>不做</b> peak*0.2 的宽松回退。
++     * 那个回退是为了保住小声说话，但对稳定噪声会把整段噪声判成语音。
++     *
++     * @param pcm PCM16LE，16kHz 单声道
++     */
++    public static boolean hasSpeechPcm16(byte[] pcm) {
++        if (pcm == null) return false;
++        int frames = pcm.length / 2 / FRAME_SAMPLES;
++        // 不到 120ms 的录音不可能是完整一句话，直接当没说话
++        if (frames * FRAME_MS < 120) return false;
++
++        double[] rms = new double[frames];
++        for (int i = 0; i < frames; i++) {
++            rms[i] = rmsOfShortLE(pcm, i * FRAME_SAMPLES, FRAME_SAMPLES);
++        }
++        double[] sorted = rms.clone();
++        java.util.Arrays.sort(sorted);
++        // 底噪取 20 分位：正常说话时停顿/换气占多数，这个值接近真实底噪
++        double noise = sorted[Math.max(0, (int) (frames * 0.2) - 1)];
++        double threshold = Math.min(MAX_RMS, Math.max(noise * 2.5, MIN_RMS));
++
++        int voiced = 0, run = 0, best = 0;
++        for (int i = 0; i < frames; i++) {
++            if (rms[i] >= threshold) {
++                voiced++;
++                run++;
++                if (run > best) best = run;
++            } else {
++                run = 0;
++            }
++        }
++        // 累计够 120ms，且有一段连续 40ms 以上：排除单帧的咔哒、碰麦声
++        return voiced * FRAME_MS >= 120 && best * FRAME_MS >= 40;
++    }
++
++    private static double rmsOfShortLE(byte[] pcm, int offset, int length) {
++        double sum = 0;
++        for (int i = 0; i < length; i++) {
++            int idx = (offset + i) * 2;
++            short v = (short) ((pcm[idx] & 0xff) | ((pcm[idx + 1] & 0xff) << 8));
++            double x = v / 32768.0;
++            sum += x * x;
++        }
++        return Math.sqrt(sum / length);
++    }
++
++    /**
 +     * 计算整段音频的有效语音区间。
 +     *
 +     * @param samples -1..1 的浮点采样
@@ -2538,7 +2601,7 @@ index 0000000..59b8c4d
 +    }
 +}
 diff --git a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
-index e27dcb2..5f0ec54 100644
+index e27dcb2..d60dcae 100644
 --- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
 +++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
 @@ -5,11 +5,15 @@ import android.content.pm.PackageManager;
@@ -2570,7 +2633,7 @@ index e27dcb2..5f0ec54 100644
  
      private final int sampleRate = 16000;
      private final int channelConfig = AudioFormat.CHANNEL_IN_MONO;
-@@ -29,9 +35,41 @@ public class AudioRecorderHelper {
+@@ -29,9 +35,47 @@ public class AudioRecorderHelper {
  
      private int bufferSize;
      private ByteArrayOutputStream outputStream;
@@ -2583,6 +2646,12 @@ index e27dcb2..5f0ec54 100644
 +    private final int maxDurationMs;
 +    /** 静音自动结束时回调（回到主线程） */
 +    private volatile Runnable onSilenceStop;
++    /**
++     * 最近一次录音里是否真的有人说话（整段能量分析，增益后判定）。
++     * 纯静音 / 稳定环境噪声为 false —— 调用方据此跳过识别，
++     * 避免 SenseVoice 之类在静音上幻觉出 "Yeah."。
++     */
++    private volatile boolean lastHadSpeech;
 +
 +    /**
 +     * 录音过程中的状态回调（r27.223）：把"是否已开口 + 静音倒计时剩余毫秒"交给界面，
@@ -2613,7 +2682,7 @@ index e27dcb2..5f0ec54 100644
          // 获取最小缓冲区大小
          int minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat);
          if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
-@@ -58,6 +96,20 @@ public class AudioRecorderHelper {
+@@ -58,6 +102,20 @@ public class AudioRecorderHelper {
          }
      }
  
@@ -2634,7 +2703,12 @@ index e27dcb2..5f0ec54 100644
      /**
       * 开始录音
       */
-@@ -76,6 +128,7 @@ public class AudioRecorderHelper {
+@@ -72,10 +130,12 @@ public class AudioRecorderHelper {
+         }
+ 
+         outputStream = new ByteArrayOutputStream();
++        lastHadSpeech = false;
+ 
          try {
              audioRecord.startRecording();
              isRecording = true;
@@ -2642,7 +2716,7 @@ index e27dcb2..5f0ec54 100644
          } catch (Exception e) {
              e.printStackTrace();
              isRecording = false;
-@@ -85,9 +138,31 @@ public class AudioRecorderHelper {
+@@ -85,9 +145,31 @@ public class AudioRecorderHelper {
          recordThread = new Thread(() -> {
              // 使用 short 数组读取 16bit 音频，避免字节对齐问题引起的爆音
              short[] shortBuffer = new short[bufferSize / 2];
@@ -2675,7 +2749,7 @@ index e27dcb2..5f0ec54 100644
                  if (readSize > 0) {
                      // 将 short 转换为 byte 写入（小端序）
                      byte[] bData = shortsToBytes(shortBuffer, readSize);
-@@ -96,6 +171,44 @@ public class AudioRecorderHelper {
+@@ -96,6 +178,44 @@ public class AudioRecorderHelper {
                      } catch (Exception e) {
                          e.printStackTrace();
                      }
@@ -2692,7 +2766,7 @@ index e27dcb2..5f0ec54 100644
 +                    }
 +                    if (gate != null) {
 +                        boolean stopNow = gate.feed(shortBuffer, readSize);
-+                        // 倒计时数字：约每 30ms 推一次（一帧一次左右），数字以 10ms 为单位变化
++                        // 倒计时数字：约每 30ms 推一次（一帧一次左右），数字以 100ms 为单位变化（1500ms 显示 15）
 +                        long now = SystemClock.uptimeMillis();
 +                        if (now - lastStatusAt >= 30) {
 +                            lastStatusAt = now;
@@ -2720,7 +2794,17 @@ index e27dcb2..5f0ec54 100644
                  }
              }
          });
-@@ -108,29 +221,43 @@ public class AudioRecorderHelper {
+@@ -103,34 +223,58 @@ public class AudioRecorderHelper {
+         recordThread.start();
+     }
+ 
++    /** 最近一次录音是否包含有效语音（stopRecord 后有效） */
++    public boolean lastHadSpeech() {
++        return lastHadSpeech;
++    }
++
+     /**
+      * 停止录音
       * @return WAV格式音频数据
       */
      public byte[] stopRecord() {
@@ -2773,10 +2857,15 @@ index e27dcb2..5f0ec54 100644
 +        // 小声说话时原始电平常常只有峰值的 1/10，先做一次限幅增益，
 +        // 本地 VAD 和云端模型拿到的信号都会更接近正常音量。
 +        audioData = applyAutoGain(audioData);
++        // 整段能量分析：增益后仍没有 120ms 以上的有效语音，就认为没说话。
++        // 放在增益之后，判定阈值随底噪自适应，小声说话也不受影响。
++        lastHadSpeech = SilenceGate.hasSpeechPcm16(audioData);
++        Log.i(TAG, "有效语音判定：" + lastHadSpeech
++                + "（" + audioData.length / 32 + "ms）");
  
          try {
              outputStream.close();
-@@ -138,7 +265,9 @@ public class AudioRecorderHelper {
+@@ -138,7 +282,9 @@ public class AudioRecorderHelper {
              e.printStackTrace();
          }
  
@@ -2787,7 +2876,7 @@ index e27dcb2..5f0ec54 100644
      }
  
      /**
-@@ -146,14 +275,78 @@ public class AudioRecorderHelper {
+@@ -146,14 +292,78 @@ public class AudioRecorderHelper {
       */
      public void release() {
          isRecording = false;
@@ -2871,7 +2960,7 @@ index e27dcb2..5f0ec54 100644
      }
  
      private byte[] shortsToBytes(short[] shorts, int length) {
-@@ -192,7 +385,8 @@ public class AudioRecorderHelper {
+@@ -192,7 +402,8 @@ public class AudioRecorderHelper {
          } catch (Exception e) {
              e.printStackTrace();
          }
