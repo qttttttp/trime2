@@ -1,6 +1,6 @@
 diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java
 --- a/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-01 19:10:02.614906123 +0800
-+++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-01 19:13:48.943928182 +0800
++++ b/app/src/main/java/com/osfans/trime/dialog/VoiceInputDialog.java	2026-12-02 10:18:06.085907300 +0800
 @@ -17,6 +17,10 @@
  import android.provider.Settings;
  import android.speech.RecognitionService;
@@ -66,8 +66,8 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInpu
 +            ms = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);
 +        } catch (Throwable ignored) {
 +        }
-+        String v = ms <= 0 ? "关闭" : String.format(java.util.Locale.US, "%.1f 秒", ms / 1000f);
-+        return "静音自动结束：" + v + "（本地 / AI 引擎有效，点击修改）";
++        if (ms <= 0) return "静音不自动结束（本地/AI 引擎有效）";
++        return String.format(java.util.Locale.US, "静音 %.1f 秒结束（本地/AI 引擎有效）", ms / 1000f);
 +    }
 +
 +    /** dp → px */
@@ -96,7 +96,7 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/dialog/VoiceInpu
 +    /** 二级弹窗：选择静音判停时长；选完只刷新标题行，不关掉引擎列表 */
 +    private static void showSilencePicker(final Context context, final TextView labelView) {
 +        final int[] values = {0, 1000, 1500, 2000, 3000};
-+        final String[] names = {"关闭（松手后才识别）", "1.0 秒", "1.5 秒（推荐）", "2.0 秒", "3.0 秒"};
++        final String[] names = {"关闭（说完点一下结束）", "1.0 秒", "1.5 秒", "2.0 秒", "3.0 秒"};
 +        int cur = 1500;
 +        try {
 +            cur = Function.getPref(context).getInt("voice_silence_timeout_ms", 1500);

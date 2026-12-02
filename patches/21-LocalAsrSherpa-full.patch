@@ -717,7 +717,7 @@ index 0000000..867f4d4
 +     * 日后若模型可用，在这里加回对应 ModelSpec 即可。
 +     */
 +    private static final List<ModelSpec> SPECS = Collections.unmodifiableList(Arrays.asList(
-+            new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤·推荐）",
++            new ModelSpec("sensevoice", "SenseVoice int8（中英日韩粤）",
 +                    "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.zip", 40L << 20, false)
 +    ));
 +
