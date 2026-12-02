@@ -1,0 +1,119 @@
+diff --git a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+--- a/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
++++ b/app/src/main/java/com/osfans/trime/speech/SilenceGate.java
+@@ -24,16 +24,18 @@
+     /** 有效语音最短时长，短于此视为没听到 */
+     public static final int MIN_SPEECH_MS = 180;
+ 
+-    private static final double MIN_RMS = 0.010;   // ≈ -40 dBFS
++    private static final double MIN_RMS = 0.0035;  // ≈ -49 dBFS，小声/远场说话的常见电平
+     private static final double MAX_RMS = 0.060;
+-    private static final double NOISE_RATIO = 2.4;
++    private static final double NOISE_RATIO = 3.0;
++    /** 宽松判定时，整段峰值低于此值就认为确实没说话 */
++    private static final double MIN_AUDIBLE_RMS = 0.004;
+     /** 一直没开口时的兜底时长，避免误触后无限录音 */
+-    private static final int NO_SPEECH_LIMIT_MS = 5000;
++    private static final int NO_SPEECH_LIMIT_MS = 6000;
+ 
+     private final int silenceTimeoutMs;
+     private final boolean realtime;
+ 
+-    private double noiseFloor = 0.004;
++    private double noiseFloor = 0.0015;
+     private int silenceMs;
+     private int voicedMs;
+     private int totalMs;
+@@ -114,10 +116,29 @@
+         double noise = sorted[Math.max(0, (int) (frames * 0.2) - 1)];
+         double threshold = Math.min(MAX_RMS, Math.max(noise * NOISE_RATIO, MIN_RMS));
+ 
++        int[] span = scan(rms, threshold);
++        if (span == null) {
++            // 小声 / 离麦克风远：绝对阈值会把整段判成静音，
++            // 这时改用相对峰值的宽松阈值再找一次，避免直接丢掉有效语音。
++            double peak = sorted[frames - 1];
++            if (peak < MIN_AUDIBLE_RMS) return null;
++            double relaxed = Math.min(MAX_RMS, Math.max(peak * 0.20, MIN_AUDIBLE_RMS));
++            span = scan(rms, relaxed);
++        }
++        if (span == null) return null;
++
++        int pad = 6; // 前后各留 120ms，避免把字头字尾削掉
++        int start = Math.max(0, (span[0] - pad) * FRAME_SAMPLES);
++        int end = Math.min(n, (span[1] + 1 + pad) * FRAME_SAMPLES);
++        return new int[]{start, end};
++    }
++
++    /** 按给定阈值扫出第一帧和最后一帧语音；有效语音不足 MIN_SPEECH_MS 返回 null */
++    private static int[] scan(double[] rms, double threshold) {
+         int first = -1;
+         int last = -1;
+         int voicedFrames = 0;
+-        for (int i = 0; i < frames; i++) {
++        for (int i = 0; i < rms.length; i++) {
+             if (rms[i] >= threshold) {
+                 if (first < 0) first = i;
+                 last = i;
+@@ -125,11 +146,7 @@
+             }
+         }
+         if (first < 0 || voicedFrames * FRAME_MS < MIN_SPEECH_MS) return null;
+-
+-        int pad = 6; // 前后各留 120ms，避免把字头字尾削掉
+-        int start = Math.max(0, (first - pad) * FRAME_SAMPLES);
+-        int end = Math.min(n, (last + 1 + pad) * FRAME_SAMPLES);
+-        return new int[]{start, end};
++        return new int[]{first, last};
+     }
+ 
+     private static double rmsOfShort(short[] x, int offset, int length) {
+diff --git a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+--- a/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
++++ b/app/src/main/java/com/osfans/trime/util/AudioRecorderHelper.java
+@@ -209,6 +209,9 @@
+             return new byte[0];
+         }
+         audioData = outputStream.toByteArray();
++        // 小声说话时原始电平常常只有峰值的 1/10，先做一次限幅增益，
++        // 本地 VAD 和云端模型拿到的信号都会更接近正常音量。
++        audioData = applyAutoGain(audioData);
+ 
+         try {
+             outputStream.close();
+@@ -271,6 +274,35 @@
+         }
+     }
+ 
++    /**
++     * 峰值归一化：把偏小的录音拉到 -3 dBFS 附近，最多放大 4 倍（+12 dB）。
++     * 只处理 PCM16LE；已经够响、或几乎无声（峰值 < 300）时原样返回，避免放大底噪。
++     */
++    private static byte[] applyAutoGain(byte[] pcm) {
++        if (pcm == null || pcm.length < 4) return pcm;
++        int peak = 0;
++        for (int i = 0; i + 1 < pcm.length; i += 2) {
++            short v = (short) ((pcm[i] & 0xff) | ((pcm[i + 1] & 0xff) << 8));
++            int a = v < 0 ? -v : v;
++            if (a > peak) peak = a;
++        }
++        if (peak < 300) return pcm;
++        double target = 0.7 * 32768;          // ≈ -3 dBFS
++        double gain = target / peak;
++        if (gain <= 1.05) return pcm;
++        if (gain > 4.0) gain = 4.0;
++        byte[] out = new byte[pcm.length];
++        for (int i = 0; i + 1 < pcm.length; i += 2) {
++            short v = (short) ((pcm[i] & 0xff) | ((pcm[i + 1] & 0xff) << 8));
++            int s = (int) Math.round(v * gain);
++            if (s > 32767) s = 32767;
++            if (s < -32768) s = -32768;
++            out[i] = (byte) (s & 0xff);
++            out[i + 1] = (byte) ((s >> 8) & 0xff);
++        }
++        return out;
++    }
++
+     private byte[] shortsToBytes(short[] shorts, int length) {
+         byte[] bytes = new byte[length * 2];
+         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(shorts, 0, length);
