@@ -1,24 +1,23 @@
 diff -ruN a/app/src/main/java/com/osfans/trime/Config.java b/app/src/main/java/com/osfans/trime/Config.java
---- a/app/src/main/java/com/osfans/trime/Config.java	2026-11-21 20:08:37.027405776 +0800
-+++ b/app/src/main/java/com/osfans/trime/Config.java	2026-11-21 20:47:53.103613417 +0800
-@@ -11,6 +11,7 @@
- 
+--- a/app/src/main/java/com/osfans/trime/Config.java	2026-12-05 14:21:28.493631299 +0800
++++ b/app/src/main/java/com/osfans/trime/Config.java	2026-12-05 14:23:10.070681768 +0800
+@@ -12,6 +12,7 @@
+ import android.content.SharedPreferences;
  import android.os.Build;
  import android.os.Environment;
 +import android.text.TextUtils;
  import android.util.Log;
  import android.view.Gravity;
  
-@@ -249,10 +250,41 @@
+@@ -308,10 +309,39 @@
          return "null";
      }
  
 +    /**
-+     * 统一的「当前方案 id」。
-+     * 工程里原来有两套取法：Rime.getRimeStatus().getSchemaId() 和
-+     * Rime.getCurrentRimeSchema()，两者在切换方案、重新部署、从设置页返回的
-+     * 瞬间会给出不同结果（后者经常短暂返回 ".default"）。
-+     * 键盘偏好键是 `<主题>_<方案>_keyboard`，方案 id 取错就会读写到另一个键上。
++     * 统一的「当前方案 id」：工程里有 Rime.getRimeStatus().getSchemaId() 和
++     * Rime.getCurrentRimeSchema() 两种取法，切换方案/重新部署/从设置返回的瞬间
++     * 会给出不同结果（后者常短暂返回 ".default"）。键盘偏好键是
++     * <主题>_<方案>_keyboard，方案 id 取错就会读写到另一个键上。
 +     */
 +    public static String currentSchema() {
 +        String s = "";
@@ -42,62 +41,51 @@ diff -ruN a/app/src/main/java/com/osfans/trime/Config.java b/app/src/main/java/c
 +    }
 +
      public static String getKeyboard() {
--        mKeyboard = Function.loadString(LuaApplication.getInstance(), getTheme() + "_" + Rime.getCurrentRimeSchema() + "_keyboard", "");
+-        mKeyboard = getKeyboard(Rime.getCurrentRimeSchema());
 -        Log.w("config", "getKeyboard: " + Rime.getCurrentRimeSchema() + ";" + mKeyboard);
 -        setKeyboard(".default", mKeyboard);
-+        // 【纯读】不要在这里回写偏好。
-+        // 旧实现在每次读取时执行 setKeyboard(".default", mKeyboard)，导致
-+        // 「打开默认键盘对话框」「解析一次键盘」这类只读动作也会改写共享数据，
-+        // 把 <主题>_.default_keyboard 变成上一次选择的镜像，污染 auto 模式。
-+        mKeyboard = Function.loadString(LuaApplication.getInstance(), getTheme() + "_" + currentSchema() + "_keyboard", "");
-+        Log.w("config", "getKeyboard: " + currentSchema() + ";" + mKeyboard);
++        // 【纯读】不在这里回写偏好。旧实现每次读取都 setKeyboard(".default", ...)，
++        // 使「打开默认键盘对话框」这类只读动作改写共享数据，污染 auto 模式。
++        String schema = currentSchema();
++        mKeyboard = getKeyboard(schema);
++        Log.w("config", "getKeyboard: " + schema + ";" + mKeyboard);
          return mKeyboard;
      }
  
-@@ -261,13 +293,34 @@
-         return Function.loadString(LuaApplication.getInstance(), getTheme() + "_" + id + "_keyboard", "");
+@@ -327,16 +357,24 @@
+         setKeyboard(s, getKeyboardState());
      }
  
-+    /**
-+     * 选「自动匹配」：只清空当前方案的键盘偏好，
-+     * 随后 InputView 会按「方案同名 → 主题 get_keyboard → qwerty36」重新解析并写回。
-+     */
-+    public static void clearKeyboard(String id) {
-+        setKeyboard(id, "");
-+    }
-+
-+    /** 设置里点了具体键盘：写当前方案 */
-     public static void setKeyboard(String s) {
-         mKeyboard = s;
--        Function.saveString(LuaApplication.getInstance(), getTheme() + "_" + Rime.getCurrentRimeSchema() + "_keyboard", s);
++    /** 设置里点了具体键盘：写当前方案（方案 id 拿不到时不写脏键）。 */
+     public static void setKeyboard(String s, KeyboardState state) {
+-        setKeyboard(Rime.getCurrentRimeSchema(), s, state);
 +        String schema = currentSchema();
 +        if (TextUtils.isEmpty(schema)) {
-+            // 方案 id 拿不到时写进去的是 `<主题>__keyboard` 这种没人会读的脏键，
-+            // 而且下次真正要用的键仍然是旧值，表现为「选了但没生效」。
 +            Log.w("config", "setKeyboard: 方案 id 为空，跳过写偏好");
 +            return;
 +        }
-+        setKeyboard(schema, s);
++        setKeyboard(schema, s, state);
      }
  
-+    /**
-+     * 唯一的键盘偏好写入点。
-+     * 只有两种调用方：设置里点了某个键盘选项、或 auto 解析完成后回写结果。
-+     */
      public static void setKeyboard(String id, String s) {
--        Function.saveString(LuaApplication.getInstance(), getTheme() + "_" + id + "_keyboard", s);
-+        if (TextUtils.isEmpty(id)) return;
-+        Function.saveString(LuaApplication.getInstance(), getTheme() + "_" + id + "_keyboard", s == null ? "" : s);
+         setKeyboard(id, s, getKeyboardState());
      }
  
-     public static String[] getKeyboards() {
++    /** 唯一的偏好写入点：id 为空跳过、s 为 null 归一成空串。 */
+     public static void setKeyboard(String id, String s, KeyboardState state) {
+-        Function.saveString(LuaApplication.getInstance(), state.key(getTheme(state) + "_" + id + "_keyboard"), s);
++        if (TextUtils.isEmpty(id)) return;
++        Function.saveString(LuaApplication.getInstance(), state.key(getTheme(state) + "_" + id + "_keyboard"), s == null ? "" : s);
+     }
+ 
+     public static void clearKeyboard(KeyboardState state) {
 diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
---- a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
-+++ b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
-@@ -15,22 +15,21 @@
+--- a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java	2026-12-05 14:21:28.494631289 +0800
++++ b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java	2026-12-05 14:26:02.123077753 +0800
+@@ -13,22 +13,21 @@
  import com.osfans.trime.BuildConfig;
  import com.osfans.trime.Config;
- import com.osfans.trime.TrimeService;
+ import com.osfans.trime.KeyboardState;
 -import com.osfans.trime.core.Rime;
  import com.osfans.trime.theme.ThemeManager;
  
@@ -121,32 +109,36 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
  
  public class KeyboardDialog implements ResourceFinder {
      private final AlertDialog mDialog;
-@@ -87,26 +86,37 @@
-                         //       (dialog, id) -> new ThemeDialog(context).show(mWindowToken))
+@@ -91,32 +90,40 @@
+ 
+     public KeyboardDialog(Context context, KeyboardState state, Runnable onSaved) {
+         mState = state;
+-        mSchema = Rime.getCurrentRimeSchema();
++        mSchema = Config.currentSchema();
+         AlertDialog.Builder builder =
+                 new AlertDialog.Builder(context, ThemeManager.getDialogTheme())
+                         .setTitle("选择默认键盘 · " + state.label)
                          .setNegativeButton(android.R.string.cancel, null);
  
--        if (Rime.getCurrentRimeSchema().equals(".default")) {
-+        if (Config.currentSchema().isEmpty()) {
+-        if (mSchema == null || mSchema.isEmpty() || mSchema.equals(".default")) {
++        if (TextUtils.isEmpty(Config.currentSchema())) {
              builder.setMessage("请先正确配置");
          } else {
-             // 1. 获取当前选中的 ID 和所有样式文件夹名
--            String currentKeyboardId = Config.getKeyboard();
-+            //    这里必须用「纯读」版本：无参 Config.getKeyboard() 旧实现会回写偏好，
-+            //    只打开对话框、什么都不选，也会改掉共享数据。
-+            //    偏好里存的就是当前实际键盘（手选值或 auto 解析后的值），直接回显。
-+            String dialogSchema = Config.currentSchema();
-+            String currentKeyboardId = Config.getKeyboard(dialogSchema);
-             String[] rawKeyboardIds = Config.getKeyboards();
+-            // 1. 获取当前选中的 ID 和所有样式文件夹名
++            // 1. 获取当前选中的 ID 和所有样式文件夹名。
++            //    Config.getKeyboard(mSchema, state) 是纯读，偏好里存的就是当前实际键盘
++            //    （手选值或 auto 解析后的值），直接回显。
+             String currentKeyboardId = Config.getKeyboard(mSchema, state);
+             String[] rawKeyboardIds = Config.getKeyboards(state);
  
 -            // 2. 准备 Lua 环境
 -            Globals luaGlobals = JsePlatform.standardGlobals();
 -            luaGlobals.finder = this;
 -
 -            // 3. 遍历并解析每个样式的显示名称
-+            // 2. 只读文本取名称，绝不执行键盘脚本。
-+            //    旧实现为了拿 name 会把 keyboards/ 下每个 .lua 执行一遍
-+            //    (loadfilex + call)，脚本里「初始化完成后挂上去」的运行时行为
-+            //    （部分按键的滑动接管等）会落到正在使用的输入法上：
++            // 2. 只读文本取 name/lock，绝不执行键盘脚本。
++            //    旧实现为拿 name 把 keyboards/ 下每个 .lua 执行一遍，脚本里
++            //    「初始化后挂上去」的运行时行为会落到正在用的输入法上——
 +            //    打开一次默认键盘，按键就只剩点击、滑动全部失效。
              List<KeyboardItem> KeyboardItems = new ArrayList<>();
              for (String id : rawKeyboardIds) {
@@ -154,7 +146,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 -                String displayName = getKeyboardNameFromLua(luaGlobals, id);
 -                if(TextUtils.isEmpty(displayName))
 +                id = id.replace(".lua", "");
-+                String displayName = readKeyboardName(id, false);
++                String displayName = readKeyboardName(id, state, false);
 +                if (TextUtils.isEmpty(displayName))
                      continue;
                  KeyboardItems.add(new KeyboardItem(id, displayName));
@@ -163,33 +155,13 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +                // 没有 lock = true 的键盘时退化为全部列出，别让列表只剩「自动匹配」
 +                for (String id : rawKeyboardIds) {
 +                    id = id.replace(".lua", "");
-+                    KeyboardItems.add(new KeyboardItem(id, readKeyboardName(id, true)));
++                    KeyboardItems.add(new KeyboardItem(id, readKeyboardName(id, state, true)));
 +                }
 +            }
  
              // 4. 【核心】按显示名称进行本地化排序
              Collections.sort(KeyboardItems, new Comparator<KeyboardItem>() {
-@@ -148,42 +158,349 @@
-                     (dialog, index) -> {
-                         dialog.dismiss();
-                         String selectedId = sortedIds[index];
--                        Config.setKeyboard(selectedId);
-                         TrimeService trime = TrimeService.getInstance();
--                        if (trime != null) {
--                            trime.setKeyboard(selectedId);
-+                        if (TextUtils.isEmpty(selectedId)) {
-+                            // 自动匹配：先清空偏好，再让输入法按「方案同名 → 主题」重算并写回
-+                            Config.clearKeyboard(dialogSchema);
-+                            if (trime != null)
-+                                trime.setKeyboard(".reload");
-+                        } else {
-+                            // 手选：写偏好
-+                            Config.setKeyboard(selectedId);
-+                            if (trime != null)
-+                                trime.setKeyboard(selectedId);
-                         }
-                     });
-         }
+@@ -167,32 +174,297 @@
          mDialog = builder.create();
      }
  
@@ -200,21 +172,15 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +        boolean hasLock;
 +    }
 +
-     /**
--     * 私有工具方法：从 main.lua 中提取 name 变量
++    /**
 +     * 从键盘脚本里读 name / lock，只做文本解析，不执行脚本。
 +     *
 +     * @param ignoreLock true 时不看 lock，直接给名字（列表为空时的兜底）
 +     * @return 显示名（带 id），不该出现在列表里时返回 null
-      */
--    private String getKeyboardNameFromLua(Globals globals, String keyboardId) {
--        LuaTable env = new LuaTable();
--        LuaTable mt = new LuaTable();
--        mt.set("__index", globals);
--        env.setmetatable(mt);
-+    private String readKeyboardName(String keyboardId, boolean ignoreLock) {
-+        String dir = Config.getKeyboardDir();
-+        LuaMeta meta = readMeta(new File(Config.getKeyboardPath(keyboardId)), new File(dir),
++     */
++    private String readKeyboardName(String keyboardId, KeyboardState state, boolean ignoreLock) {
++        String dir = new File(Config.getThemeDir(Config.getTheme(state)), "keyboards").getAbsolutePath();
++        LuaMeta meta = readMeta(new File(Config.getKeyboardPath(keyboardId, state)), new File(dir),
 +                new HashSet<String>(), 0);
 +        if (meta == null) return keyboardId;
 +        if (!ignoreLock && !(meta.hasLock && meta.lock)) return null;
@@ -222,14 +188,18 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +        return name + " (" + keyboardId + ")";
 +    }
 +
-+    /**
+     /**
+-     * 私有工具方法：从 main.lua 中提取 name 变量
 +     * 读一个键盘脚本的 name / lock，并跟着 require 一路往下找。
-+     *
-+     * 键盘之间常常是复用的：某个键盘在自己的文件里只写「在 qwerty36 的基础上改几个键」，
-+     * name / lock（尤其是 lock = true）留在被 require 的文件里。只读自己这一份，
-+     * 这类键盘就会被当成「没有 lock」而整个从列表里消失。
-+     * 这里按文本跟进 require 链，缺什么补什么；自己显式写了的以自己为准。
-+     */
++     * 键盘之间常复用：某个键盘只写「在 qwerty36 基础上改几个键」，name / lock
++     * 留在被 require 的文件里。这里按文本跟进 require 链，缺什么补什么，
++     * 自己显式写了的以自己为准。
+      */
+-    private String getKeyboardNameFromLua(Globals globals, String keyboardId) {
+-        LuaTable env = new LuaTable();
+-        LuaTable mt = new LuaTable();
+-        mt.set("__index", globals);
+-        env.setmetatable(mt);
 +    private static LuaMeta readMeta(File file, File dir, Set<String> seen, int depth) {
 +        if (file == null || depth > 6) return null;
 +        String key;
@@ -245,7 +215,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +        StringBuilder src = new StringBuilder();
 +        BufferedReader reader = null;
          try {
--            String path = Config.getKeyboardPath(keyboardId);
+-            String path = Config.getKeyboardPath(keyboardId, mState);
 -            LuaValue chunk = globals.loadfilex(path, env);
 -            if (chunk.isfunction()) {
 -                chunk.call();
@@ -272,30 +242,8 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
          }
 -        return keyboardId;
 +
-+        // 【兼容上游编辑器 5025587b】编辑器把改动写进同名 .custom.lua sidecar
-+        // （LuaPatchManager.file()）。上游原本在执行脚本后 applyFile 让补丁里的 name/lock
-+        // 生效；这里不执行脚本，改为把 sidecar 当文本读进来，用同一套解析覆盖 name/lock。
-+        // 这样「编辑器改过显示名的键盘」在选择列表里仍显示新名字，同时不触发脚本执行的
-+        // 副作用（那正是本补丁要修的滑动失效问题）。sidecar 里的复杂 Lua 只当文本看，
-+        // 解析不到就忽略，绝不影响主文件。
-+        File side = sidecarOf(file);
-+        if (side != null && side.isFile()) {
-+            BufferedReader sr = null;
-+            try {
-+                sr = new BufferedReader(new InputStreamReader(new FileInputStream(side), "UTF-8"));
-+                String line;
-+                while ((line = sr.readLine()) != null) src.append(line).append('\n');
-+            } catch (Exception ignored) {
-+            } finally {
-+                if (sr != null) {
-+                    try { sr.close(); } catch (Exception ignored) {}
-+                }
-+            }
-+        }
-+
-+        // 先整份去掉注释（含 --[[ ... ]] / --[==[ ... ]==] 块注释），再逐行看字段。
-+        // 块注释按行处理不了，里面出现的 name = "示例" / lock = true 会被当成真字段，
-+        // 让不该进列表的键盘混进来，或让真字段被注释里的值覆盖。
++        // 先整份去掉注释（含块注释），再逐行看字段；
++        // 块注释里的 name = "示例" / lock = true 会被误当成真字段。
 +        for (String line : stripLuaComments(src.toString()).split("\n", -1)) {
 +            String text = stripComment(line).trim();
 +            if (text.isEmpty()) continue;
@@ -324,14 +272,6 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +            }
 +        }
 +        return meta;
-+    }
-+
-+    /** 主键盘脚本对应的编辑器 sidecar: qwerty36.lua -> qwerty36.custom.lua */
-+    private static File sidecarOf(File base) {
-+        if (base == null) return null;
-+        String n = base.getName();
-+        if (!n.endsWith(".lua") || n.endsWith(".custom.lua")) return null;
-+        return new File(base.getParentFile(), n.substring(0, n.length() - 4) + ".custom.lua");
 +    }
 +
 +    /** require 里的名字 -> 实际文件；兼容 "x"、"x.lua"、"keyboards/x" 三种写法 */
@@ -384,10 +324,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
 +        }
 +    }
 +
-+    /**
-+     * 去掉整份脚本里的注释（行注释 + 块注释），字符串与长字符串原样保留。
-+     * Lua 的块注释是 --[[ ... ]] 或 --[==[ ... ]==]，可以跨行；只按行切是切不掉的。
-+     */
++    /** 去掉整份脚本里的注释（行注释 + 块注释），字符串与长字符串原样保留。 */
 +    private static String stripLuaComments(String src) {
 +        StringBuilder out = new StringBuilder(src.length());
 +        int i = 0, n = src.length();
@@ -541,11 +478,10 @@ diff -ruN a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/
      }
  
      public void show() {
-
 diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/java/com/osfans/trime/InputView.java
---- a/app/src/main/java/com/osfans/trime/InputView.java	2026-11-21 20:08:37.027405776 +0800
-+++ b/app/src/main/java/com/osfans/trime/InputView.java	2026-11-21 21:17:41.815727385 +0800
-@@ -60,10 +60,7 @@
+--- a/app/src/main/java/com/osfans/trime/InputView.java	2026-12-05 14:21:28.495631280 +0800
++++ b/app/src/main/java/com/osfans/trime/InputView.java	2026-12-05 14:22:50.991860114 +0800
+@@ -51,10 +51,7 @@
          super(context);
          setClipChildren(false);
          setClipToPadding(false);
@@ -557,7 +493,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/jav
      }
  
      @Override
-@@ -130,21 +127,50 @@
+@@ -121,21 +118,50 @@
  
      private String mCurrentSchemaId;
  
@@ -610,7 +546,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/jav
          // 获取或创建 KeyboardView
          KeyboardView targetView = mViewCache.get(id);
          if (targetView == null) {
-@@ -197,48 +223,108 @@
+@@ -190,48 +216,108 @@
      }
  
      private String getKeyboardId(String id) {
@@ -755,7 +691,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/jav
      }
  
      @Override
-@@ -258,6 +344,15 @@
+@@ -251,6 +337,15 @@
              if (BuildConfig.DEBUG)
                  e.printStackTrace();
          }
@@ -771,7 +707,7 @@ diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/jav
          if (!name.endsWith(".lua"))
              return null;
          try {
-@@ -286,7 +381,13 @@
+@@ -279,7 +374,13 @@
              return null;
          if (filename.startsWith("/"))
              return filename;
@@ -787,9 +723,9 @@ diff -ruN a/app/src/main/java/com/osfans/trime/InputView.java b/app/src/main/jav
  
      public void invalidateComposingKeys() {
 diff -ruN a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
---- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java	2026-11-21 20:08:37.027405776 +0800
-+++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java	2026-11-21 20:08:37.029405843 +0800
-@@ -303,10 +303,31 @@
+--- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java	2026-12-05 14:21:28.496631271 +0800
++++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java	2026-12-05 14:22:50.991860114 +0800
+@@ -325,10 +325,31 @@
      }
  
      public static String getKeyboard(String id) {
