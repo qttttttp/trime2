@@ -1,13 +1,14 @@
 diff -ruN --no-dereference a/app/build.gradle.kts b/app/build.gradle.kts
 --- a/app/build.gradle.kts	2026-12-07 13:53:44.000000000 +0800
 +++ b/app/build.gradle.kts	2026-12-08 09:00:00.000000000 +0800
-@@ -219,5 +219,9 @@
+@@ -219,5 +219,10 @@
      implementation("com.squareup.okhttp3:okhttp:4.9.1")
      implementation("com.google.code.gson:gson:2.8.6")
 +    // 上游 a1cda363 新增 SvgBackgroundDrawable,依赖 AndroidSVG 渲染 SVG 主题背景,
 +    // 但上游 build.gradle.kts 漏加依赖,导致 compileReleaseJavaWithJavac 报
-+    // "package com.caverock.androidsvg does not exist"。这里补上。
-+    implementation("com.caverock.androidsvg:androidsvg:1.4")
++    // "package com.caverock.androidsvg does not exist"。这里补上 Android 版 AAR
++    // (注意坐标是 com.caverock:androidsvg-aar,不是 com.caverock.androidsvg:androidsvg)。
++    implementation("com.caverock:androidsvg-aar:1.4")
      // Testing
      //testImplementation(libs.junit)
      //testImplementation(libs.kotest.runner.junit5)

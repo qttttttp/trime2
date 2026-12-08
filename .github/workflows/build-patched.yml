@@ -26,9 +26,12 @@ on:
       # 离线 AAR 生成工具变了要重新构建
       - "tools/**"
   schedule:
-    # 每天 UTC 18:00 (北京时间 02:00) 跟随上游自动构建
-    # 定时触发会先比对上游提交,与上次构建记录相同则跳过(见 check job)
-    - cron: "0 18 * * *"
+    # 每 3 小时 + 每 6 小时错峰检查上游（原每天一次太稀疏，且 GitHub 定时在
+    # 高峰期常延迟数小时甚至跳过，导致上游更新后迟迟不构建）。
+    # 分钟用 :17 / :47 错开整点，减轻排队延迟；两组时间互为备份。
+    # check job 有上游 SHA 去重，相同即跳过、不会真正构建，高频轮询不浪费构建资源。
+    - cron: "17 */3 * * *"
+    - cron: "47 */6 * * *"
 
 permissions:
   contents: write
@@ -417,6 +420,18 @@ jobs:
           rm -rf app/src/main/assets/mlkit-offline
           mkdir -p app/src/main/assets/mlkit-offline
 
+      - name: 准备 sherpa-onnx AAR（本地 ASR 运行时）
+        run: |
+          set -e
+          # 27 号补丁的 LocalAsrEngine 依赖 com.k2fsa.sherpa.onnx.*；
+          # AAR 不入库，构建期下载到 app/libs/ 后由 fileTree 自动纳入编译。
+          # 版本必须与补丁 builder API 对齐：2.0.3 用 setXxx 系列方法。
+          mkdir -p app/libs
+          curl -fsSL --retry 3 --retry-delay 2 -o app/libs/sherpa-onnx-2.0.3.aar \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar
+          echo "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50  app/libs/sherpa-onnx-2.0.3.aar" | sha256sum -c -
+          ls -lh app/libs/sherpa-onnx-2.0.3.aar
+
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
@@ -463,10 +478,13 @@ jobs:
             exit 1
           fi
 
+          # 关闭构建缓存：上游新增 emoji 文件名(如 🌐.png)时,
+          # compressReleaseAssets 写缓存会因 "Could not get file mode" 失败,
+          # 关掉即可规避(只影响二次构建速度,不影响产物)。
           printf '%s\n' \
             'org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8' \
             'org.gradle.parallel=true' \
-            'org.gradle.caching=true' \
+            'org.gradle.caching=false' \
             'android.useAndroidX=true' \
             'API_KEY=""' \
             'API_ID=""' \
