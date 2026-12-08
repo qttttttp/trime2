@@ -1,0 +1,517 @@
+/*
+ * SPDX-FileCopyrightText: 2015 - 2025 Rime community
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+package com.osfans.trime;
+
+import static android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+import static android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+import static android.content.res.Configuration.UI_MODE_NIGHT_YES;
+
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.Environment;
+import android.text.TextUtils;
+import android.util.Log;
+import android.view.Gravity;
+
+import com.androlua.LuaApplication;
+import com.osfans.trime.core.Rime;
+import com.osfans.trime.theme.ThemeManager;
+import com.osfans.trime.util.Function;
+
+import java.io.File;
+import java.io.FilenameFilter;
+
+public class Config {
+
+    private static String mGroup = null;
+    private static String mKeyboard;
+
+
+    public static boolean isSpeakKeyLabel() {
+        return false;
+    }
+
+
+    public static String getDataDir() {
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "rime");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String getGroup() {
+        if (mGroup == null)
+            mGroup = Function.loadString(LuaApplication.getInstance(), "select_schema_group", "default");
+        return mGroup;
+    }
+
+    public static String getUserDataDir() {
+        File dir = new File(getDataDir(), "schemas/" + getGroup());
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String getScriptsDir() {
+        File dir = new File(getDataDir(), "scripts");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String getScriptsPath(String name) {
+        File f = new File(getThemeDir(getTheme()), "scripts/" + name);
+        if (f.exists())
+            return f.getAbsolutePath();
+        return new File(getScriptsDir(), name).getAbsolutePath();
+    }
+
+    public static String[] getGroups() {
+        File dir = new File(getDataDir(), "schemas");
+        String[] list = dir.list();
+        if (list == null)
+            list = new String[0];
+        return list;
+    }
+
+    public static void setGroup(String s) {
+        mGroup = s;
+        Function.saveString(LuaApplication.getInstance(), "select_schema_group", s);
+    }
+
+    public static String getTheme() {
+        return getTheme(getKeyboardState());
+    }
+
+    public static String getTheme(KeyboardState state) {
+        return getStateString("theme", state, "default");
+    }
+
+    public static void setTheme(String s) {
+        setTheme(s, getKeyboardState());
+    }
+
+    public static void setTheme(String s, KeyboardState state) {
+        Function.saveString(LuaApplication.getInstance(), state.key("theme"), s);
+    }
+
+    public static void clearTheme(KeyboardState state) {
+        Function.getPref(LuaApplication.getInstance()).edit().remove(state.key("theme")).apply();
+    }
+
+    public static boolean hasThemeOverride(KeyboardState state) {
+        return Function.getPref(LuaApplication.getInstance()).contains(state.key("theme"));
+    }
+
+    public static KeyboardState getKeyboardState() {
+        return KeyboardState.of(
+                LuaApplication.getInstance().getResources().getConfiguration().orientation == ORIENTATION_LANDSCAPE,
+                isFloatMode(), isSmallMode());
+    }
+
+    private static String getStateString(String key, KeyboardState state, String fallback) {
+        SharedPreferences preferences = Function.getPref(LuaApplication.getInstance());
+        for (KeyboardState candidate = state; candidate != null; candidate = candidate.fallback()) {
+            String value = preferences.getString(candidate.key(key), null);
+            if (value != null) return value;
+        }
+        return fallback;
+    }
+
+    public static String getThemeDir() {
+        File dir = new File(getDataDir(), "themes");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String getThemeDir(String s) {
+        File dir = new File(getThemeDir(), s);
+        return dir.getAbsolutePath();
+    }
+
+    public static String getThemePath(String s) {
+        File dir = new File(getThemeDir(getTheme()), s);
+        return dir.getAbsolutePath();
+    }
+
+    public static String getThemePath(String d, String s) {
+        File dir = new File(getThemeDir(d), s);
+        return dir.getAbsolutePath();
+    }
+
+    public static String getKeyboardDir() {
+        File dir = new File(getThemeDir(getTheme()), "keyboards");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String[] getStyles() {
+        return getStyles(getKeyboardState());
+    }
+
+    public static String[] getStyles(KeyboardState state) {
+        File dir = new File(getThemeDir(getTheme(state)), "styles");
+        String[] list = dir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return new File(dir, name + "/main.lua").exists();
+            }
+        });
+        if (list == null)
+            list = new String[0];
+
+        return list;
+    }
+
+    public static String getStyleKey(String s) {
+        return getStyleKey(s, getKeyboardState());
+    }
+
+    public static String getStyleKey(String theme, KeyboardState state) {
+        return state.key(theme + (isNightMode() ? "_style_night" : "_style"));
+    }
+
+    private static boolean isNightMode() {
+        return (LuaApplication.getInstance().getResources().getConfiguration().uiMode & UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES;
+    }
+
+    public static String getStyleKey() {
+        return getStyleKey(getTheme());
+    }
+
+    public static void setStyle(String s) {
+        setStyle(s, getKeyboardState());
+    }
+
+    public static void setStyle(String s, KeyboardState state) {
+        Function.saveString(LuaApplication.getInstance(), getStyleKey(getTheme(state), state), s);
+    }
+
+    public static void clearStyle(KeyboardState state) {
+        Function.getPref(LuaApplication.getInstance()).edit().remove(getStyleKey(getTheme(state), state)).apply();
+    }
+
+    public static boolean hasStyleOverride(KeyboardState state) {
+        return Function.getPref(LuaApplication.getInstance()).contains(getStyleKey(getTheme(state), state));
+    }
+
+    public static String getStyle() {
+        return getStyle(getKeyboardState());
+    }
+
+    public static String getStyle(KeyboardState state) {
+        String theme = getTheme(state);
+        return getStyle(theme, state, ThemeManager.getDefaultStyle(theme));
+    }
+
+    public static String getStyle(String theme, KeyboardState state, String fallback) {
+        SharedPreferences preferences = Function.getPref(LuaApplication.getInstance());
+        for (KeyboardState candidate = state; candidate != null; candidate = candidate.fallback()) {
+            String value;
+            if (isNightMode()) {
+                value = preferences.getString(candidate.key(theme + "_style_night"), null);
+                if (value != null) return value;
+            }
+            value = preferences.getString(candidate.key(theme + "_style"), null);
+            if (value != null) return value;
+        }
+        return fallback;
+    }
+
+    public static String getStyleDir() {
+        File dir = new File(getThemeDir(getTheme()), "styles");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    public static String getStyleDir(String s) {
+        File dir = new File(getStyleDir(), s);
+        return dir.getAbsolutePath();
+    }
+
+    public static String getStylePath(String d, String s) {
+        File dir = new File(getStyleDir(d), s);
+        return dir.getAbsolutePath();
+    }
+
+    public static String getStylePath(String s) {
+        File dir = new File(getStyleDir(getStyle()), s);
+        return dir.getAbsolutePath();
+    }
+    public static int getDialogTheme(){
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
+            return android.R.style.Theme_Material_Dialog;
+        }
+        if ((LuaApplication.getInstance().getResources().getConfiguration().uiMode & UI_MODE_NIGHT_MASK) == UI_MODE_NIGHT_YES) {
+            return android.R.style.Theme_DeviceDefault_Dialog_Alert;
+        } else {
+            return android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        }
+    }
+
+    public static String[] getThemes() {
+        File dir = new File(getThemeDir());
+        String[] list = dir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return new File(dir, name + "/main.lua").exists();
+            }
+        });
+        if (list == null)
+            list = new String[0];
+        return list;
+    }
+
+    public static String getImagePath(String s) {
+        return new File(getThemeDir(getTheme()), "images/" + s).getAbsolutePath();
+    }
+
+    /** 查找配色媒体：保留旧版相对路径，再查找配色专用媒体目录，最后回退主题。 */
+    public static File findStyleMedia(String name, String folder) {
+        return com.osfans.trime.theme.MediaResourcePaths.find(
+                new File(getStyleDir(getStyle())),
+                new File(getThemeDir(getTheme()), folder), folder, name);
+    }
+
+    public static String findImagePath(String s) {
+        File file = findStyleMedia(s, "images");
+        if (file != null) return file.getAbsolutePath();
+        file = new File(getDataDir(), "images/" + s);
+        return file.isFile() ? file.getAbsolutePath() : "";
+    }
+
+    public static String getSoundPath(String s) {
+        return new File(getThemeDir(getTheme()), "sounds/" + s).getAbsolutePath();
+    }
+
+    public static String getFontPath(String s) {
+        File f = new File(getStylePath(s));
+        if (f.exists())
+            return f.getAbsolutePath();
+        f = new File(getThemePath("fonts/" + s));
+        if (f.exists())
+            return f.getAbsolutePath();
+        f = new File(getDataDir(), "fonts/" + s);
+        if (f.exists())
+            return f.getAbsolutePath();
+        return "null";
+    }
+
+    /**
+     * 统一的「当前方案 id」：工程里有 Rime.getRimeStatus().getSchemaId() 和
+     * Rime.getCurrentRimeSchema() 两种取法，切换方案/重新部署/从设置返回的瞬间
+     * 会给出不同结果（后者常短暂返回 ".default"）。键盘偏好键是
+     * <主题>_<方案>_keyboard，方案 id 取错就会读写到另一个键上。
+     */
+    public static String currentSchema() {
+        String s = "";
+        try {
+            s = Rime.getRimeStatus().getSchemaId();
+        } catch (Throwable ignored) {
+        }
+        if (TextUtils.isEmpty(s) || ".default".equals(s)) {
+            try {
+                s = Rime.getCurrentRimeSchema();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (TextUtils.isEmpty(s) || ".default".equals(s)) {
+            try {
+                s = Function.getPref(LuaApplication.getInstance()).getString("select_schema_id", "");
+            } catch (Throwable ignored) {
+            }
+        }
+        return s == null ? "" : s;
+    }
+
+    public static String getKeyboard() {
+        // 【纯读】不在这里回写偏好。旧实现每次读取都 setKeyboard(".default", ...)，
+        // 使「打开默认键盘对话框」这类只读动作改写共享数据，污染 auto 模式。
+        String schema = currentSchema();
+        mKeyboard = getKeyboard(schema);
+        Log.w("config", "getKeyboard: " + schema + ";" + mKeyboard);
+        return mKeyboard;
+    }
+
+    public static String getKeyboard(String id) {
+        return getKeyboard(id, getKeyboardState());
+    }
+
+    public static String getKeyboard(String id, KeyboardState state) {
+        return getStateString(getTheme(state) + "_" + id + "_keyboard", state, "");
+    }
+
+    public static void setKeyboard(String s) {
+        setKeyboard(s, getKeyboardState());
+    }
+
+    /** 设置里点了具体键盘：写当前方案（方案 id 拿不到时不写脏键）。 */
+    public static void setKeyboard(String s, KeyboardState state) {
+        String schema = currentSchema();
+        if (TextUtils.isEmpty(schema)) {
+            Log.w("config", "setKeyboard: 方案 id 为空，跳过写偏好");
+            return;
+        }
+        setKeyboard(schema, s, state);
+    }
+
+    public static void setKeyboard(String id, String s) {
+        setKeyboard(id, s, getKeyboardState());
+    }
+
+    /** 唯一的偏好写入点：id 为空跳过、s 为 null 归一成空串。 */
+    public static void setKeyboard(String id, String s, KeyboardState state) {
+        if (TextUtils.isEmpty(id)) return;
+        Function.saveString(LuaApplication.getInstance(), state.key(getTheme(state) + "_" + id + "_keyboard"), s == null ? "" : s);
+    }
+
+    public static void clearKeyboard(KeyboardState state) {
+        clearKeyboard(Rime.getCurrentRimeSchema(), state);
+    }
+
+    public static void clearKeyboard(String id, KeyboardState state) {
+        String key = getTheme(state) + "_" + id + "_keyboard";
+        Function.getPref(LuaApplication.getInstance()).edit().remove(state.key(key)).apply();
+    }
+
+    public static boolean hasKeyboardOverride(KeyboardState state) {
+        return hasKeyboardOverride(Rime.getCurrentRimeSchema(), state);
+    }
+
+    public static boolean hasKeyboardOverride(String id, KeyboardState state) {
+        String key = getTheme(state) + "_" + id + "_keyboard";
+        return Function.getPref(LuaApplication.getInstance()).contains(state.key(key));
+    }
+
+    public static String[] getKeyboards() {
+        return getKeyboards(getKeyboardState());
+    }
+
+    public static String[] getKeyboards(KeyboardState state) {
+        String[] list = new File(getThemeDir(getTheme(state)), "keyboards").list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return name.endsWith(".lua") && !com.osfans.trime.editor.LuaPatchManager.isPatch(name);
+            }
+        });
+        return list == null ? new String[0] : list;
+    }
+
+
+    public static String getKeyboardPath(String keyboardId) {
+        return getKeyboardPath(keyboardId, getKeyboardState());
+    }
+
+    public static String getKeyboardPath(String keyboardId, KeyboardState state) {
+        return new File(new File(getThemeDir(getTheme(state)), "keyboards"), keyboardId + ".lua").getAbsolutePath();
+    }
+
+    public static int getSmallModeGravity() {
+        return Function.getPref(LuaApplication.getInstance()).getInt("small_mode_gravity", Gravity.LEFT);
+    }
+
+    public static void setSmallModeGravity(int g) {
+        Function.getPref(LuaApplication.getInstance()).edit().putInt("small_mode_gravity", g).commit();
+    }
+
+    public static boolean isSmallMode() {
+        return !isFloatMode() && Rime.getRimeOption("small_mode");
+        //return Function.getPref(LuaApplication.getInstance()).getBoolean("small_mode", false)|| isFloatMode();
+    }
+
+    public static void setSmallMode(boolean b) {
+        Function.getPref(LuaApplication.getInstance()).edit().putBoolean("small_mode", b).commit();
+    }
+
+
+    public static int getSmallModeWidth() {
+        return getSmallModeWidth(TrimeService.getInstance().getMaxWidth());
+    }
+
+    public static int getSmallModeWidth(int availableWidth) {
+        return Function.getPref(LuaApplication.getInstance()).getInt(getKey("small_mode_width"), Function.getPref(LuaApplication.getInstance()).getInt("small_mode_width", (int) (availableWidth * 0.8)));
+    }
+
+    public static void setSmallModeWidth(int w) {
+        Function.getPref(LuaApplication.getInstance()).edit().putInt(getKey("small_mode_width"), w).commit();
+    }
+
+    public static void setFloatMode(boolean b) {
+        Function.getPref(LuaApplication.getInstance()).edit().putBoolean("float_mode", b).commit();
+    }
+
+    public static boolean isFloatMode() {
+        return Rime.getRimeOption("float_mode");
+        //return Function.getPref(LuaApplication.getInstance()).getBoolean("float_mode", false);
+    }
+
+    public static void setFloatModeX(float x) {
+        Function.getPref(LuaApplication.getInstance()).edit().putFloat(getKey("float_mode_x"), x).commit();
+    }
+
+    public static void setFloatModeY(float y) {
+        Function.getPref(LuaApplication.getInstance()).edit().putFloat(getKey("float_mode_y"), y).commit();
+    }
+
+    public static float getFloatModeX() {
+        return Function.getPref(LuaApplication.getInstance()).getFloat(getKey("float_mode_x"),  Function.getPref(LuaApplication.getInstance()).getFloat("float_mode_x", 0));
+    }
+
+    public static float getFloatModeY() {
+        return Function.getPref(LuaApplication.getInstance()).getFloat(getKey("float_mode_y"), Function.getPref(LuaApplication.getInstance()).getFloat("float_mode_y", 0));
+    }
+
+    public static void setKeyboardHeightScale(float height) {
+        height = getKeyboardHeightScale() * height;
+        if (height < 0.5)
+            height = 0.5f;
+        else if (height > 2) {
+            height = 2f;
+        }
+        Function.getPref(LuaApplication.getInstance()).edit().putFloat(getKey("keyboard_height"), height).commit();
+    }
+
+    public static float getKeyboardHeightScale() {
+        int height = LuaApplication.getInstance().getResources().getDisplayMetrics().heightPixels;
+        float scale = Function.getPref(LuaApplication.getInstance()).getFloat(getKey("keyboard_height"), Function.getPref(LuaApplication.getInstance()).getFloat("keyboard_height", 1f));
+        int raw=ThemeManager.getRawContentHeight();
+        if(raw*scale>height*0.95){
+            return height*0.95f/raw;
+        }
+        return scale;
+    }
+
+    private static String getKey(String s) {
+        return getKeyboardState().key(s);
+    }
+    private static boolean _hide_comment;
+    public static void set_hide_comment(boolean b) {
+        _hide_comment=b;
+    }
+
+    public static boolean is_hide_comment() {
+        return _hide_comment;
+    }
+
+    private static boolean _hide_key_hint;
+    public static void set_hide_key_hint(boolean b) {
+        _hide_key_hint=b;
+    }
+
+    public static boolean is_hide_key_hint() {
+        return _hide_key_hint;
+    }
+
+}
