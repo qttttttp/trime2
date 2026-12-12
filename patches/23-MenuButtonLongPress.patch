@@ -1,0 +1,188 @@
+diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
+--- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
++++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
+@@ -1,5 +1,6 @@
+ package com.osfans.trime.keyboard;
+ 
++import android.app.AlertDialog;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.res.ColorStateList;
+@@ -248,10 +249,176 @@ public final class MenuKeyboardView extends LinearLayout {
+             MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
+             KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
+             if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
+-            View tile=panelUi.tile(display.label,display.icon,display.fallback,key.getTable(),display.current,display.next,()->activate(event));
++            final String slot=buttonSlot(event);
++            final LuaValue picked=buttonPick(slot);
++            String shown=display.label;
++            if(!picked.isnil())shown=shown+" →"+presetLabel(picked);
++            View tile=panelUi.tile(shown,display.icon,display.fallback,key.getTable(),display.current,display.next,()->{
++                LuaValue chosen=buttonPick(slot);
++                if(chosen.isnil())activate(event);else runPreset(chosen,display.label);
++            });
++            if(slot!=null)tile.setOnLongClickListener(v->{if(!disposed)chooseButtonPreset(slot);return true;});
+             LayoutParams lp=new LayoutParams(0,-1,1);lp.setMargins(spacing/2,0,spacing/2,0);line.addView(tile,lp);
+         }
+         if(line!=null){int remainder=count%columns;for(int n=remainder;n>0&&n<columns;n++)line.addView(new View(getContext()),new LayoutParams(0,-1,1));}
+     }
++    /**
++     * 菜单里可以用长按改点击行为的四个按钮（与主题默认标签一致）。
++     * 只有这四类会挂长按监听，避免误改其它键。
++     */
++    private String buttonSlot(Event event){
++        String select=event.getSelect();
++        if("clipboard".equals(select))return "clipboard";
++        if("phrase".equals(select))return "phrase";
++        if("symbols".equals(select)||"symbols_ext".equals(select))return "symbols";
++        if(event.getCode()==KeyEvent.KEYCODE_SETTINGS&&"scripts".equals(event.getOption()))return "scripts";
++        return null;
++    }
++    private String buttonPref(String slot){return "menu_button_script_"+slot;}
++    private String buttonSlotName(String slot){
++        if("clipboard".equals(slot))return "剪贴板";
++        if("phrase".equals(slot))return "常用语";
++        if("symbols".equals(slot))return "符号";
++        if("scripts".equals(slot))return "脚本";
++        return slot;
++    }
++    /**
++     * 读回该按钮绑定的 preset_keys 项；没绑定返回 LuaValue.NIL。
++     *
++     * 偏好里存的是 preset_keys 的【键名】（如 LunarDate），不是文件名。
++     * 这样重置原型即恢复默认，且和主题里 override 的写法完全一致。
++     */
++    private LuaValue buttonPick(String slot){
++        if(slot==null)return LuaValue.NIL;
++        String key=Function.loadString(getContext(),buttonPref(slot),"");
++        if(key==null||key.trim().isEmpty())return LuaValue.NIL;
++        LuaValue value=Key.presetKeys.get(key.trim());
++        return value.istable()?value:LuaValue.NIL;
++    }
++    /** 绑定项在菜单里显示的名字：优先 label，其次去掉 .lua 的文件名。 */
++    private String presetLabel(LuaValue action){
++        String label=action.istable()?action.get("label").optjstring(""):"";
++        if(!label.isEmpty())return label;
++        String command=action.istable()?action.get("command").optjstring(""):"";
++        return command.replaceFirst("^.*/","").replaceFirst("\\.lua$","");
++    }
++    /** 与「脚本」页点击脚本一致：交给服务执行，走 function 事件。 */
++    private void runPreset(LuaValue action,String label){
++        if(disposed||action==null||!action.istable())return;
++        // 复制一份再塞 label：直接改 preset_keys 里的表会污染主题的原型
++        LuaTable copy=new LuaTable();
++        for(LuaValue key:action.checktable().keys())copy.set(key,action.get(key));
++        copy.set("label",TextUtils.isEmpty(label)?presetLabel(action):label);
++        close.run();service.onEvent(new Event(copy));
++    }
++    /**
++     * 收集 preset_keys 里「command 指向 lua 脚本」的项，供长按挑选。
++     *
++     * 为什么不再用 MenuResourceChoices：
++     *   它枚举的是磁盘 scripts 目录，和键盘上真正能用的 preset_keys 不是一套；
++     *   脚本一多，构造时要把整目录连 label 一起解析，长按明显卡顿，长列表也不好翻。
++     *
++     * 这里只取 preset_keys 里已经声明的项，量级小、且天然带 label，
++     * 更贴近「键盘上能直接点的脚本」这个语义。
++     *
++     * preset_keys 带 __index 元表（主题覆盖 + 默认主题兜底），keys() 只给本表的键。
++     * 所以本表和 __index 原表各走一遍，否则会漏掉从默认主题继承的脚本项。
++     * 用 rawget 取元表里的原表：get 会再走一遍 __index，这里要的正是那一层。
++     */
++    private void collectPresetScripts(java.util.List<String> outKeys,java.util.List<LuaValue> actions,java.util.Set<String> seen){
++        collectPresetScripts(Key.presetKeys,outKeys,actions,seen);
++    }
++    /**
++     * 取 __index 指向的原表；不在这里标记 visited。
++     * 成环由 collectPresetScripts 入口那次 seen 去重挡住，两处都标记会让父表永远取不到。
++     */
++    private LuaValue parentTable(LuaValue table){
++        LuaValue meta=table.getmetatable();
++        LuaValue parent=meta==null?LuaValue.NIL:meta.rawget("__index");
++        return parent.istable()?parent:LuaValue.NIL;
++    }
++    private void collectPresetScripts(LuaValue table,java.util.List<String> outKeys,java.util.List<LuaValue> actions,java.util.Set<String> seen){
++        if(!table.istable())return;
++        // 同一个表只展开一次：既防 __index 自指/成环，也防主题表与默认表互相引用
++        if(!seen.add("t@"+System.identityHashCode(table)))return;
++        for(LuaValue key:table.checktable().keys()){
++            String name=key.optjstring("");
++            if(name.isEmpty())continue;
++            LuaValue action=table.rawget(key);
++            if(!action.istable())continue;
++            String command=action.get("command").optjstring("");
++            // 只看 command 指向 .lua 的项：其余（run/date/deploy…）不是脚本
++            if(!command.endsWith(".lua"))continue;
++            if(!seen.add("k@"+name))continue;      // 主题覆盖同名项时保留主题那份
++            outKeys.add(name);actions.add(action);
++        }
++        collectPresetScripts(parentTable(table),outKeys,actions,seen);
++    }
++    /**
++     * 长按按钮：从 preset_keys 里挑一个 command 指向 lua 的项来替换点击行为。
++     * 项数多时按列铺开（每列最多 PER_COLUMN 个），避免一长条竖列表要滑半天。
++     */
++    private void chooseButtonPreset(String slot){
++        final Context ctx=getContext();
++        final java.util.List<String> keys=new java.util.ArrayList<>();
++        final java.util.List<LuaValue> actions=new java.util.ArrayList<>();
++        try{collectPresetScripts(keys,actions,new java.util.LinkedHashSet<>());}
++        catch(Throwable error){Toast.makeText(ctx,"读取 preset_keys 失败",Toast.LENGTH_SHORT).show();return;}
++        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有 command 为 .lua 的项",Toast.LENGTH_SHORT).show();return;}
++        // 按显示名排序，找起来更快
++        Integer[] order=new Integer[keys.size()];
++        for(int i=0;i<order.length;i++)order[i]=i;
++        java.util.Arrays.sort(order,(a,b)->presetLabel(actions.get(a)).compareTo(presetLabel(actions.get(b))));
++        final int PER_COLUMN=8;
++        int columns=(keys.size()+PER_COLUMN-1)/PER_COLUMN;
++        final android.widget.HorizontalScrollView hScroll=new android.widget.HorizontalScrollView(ctx);
++        hScroll.setHorizontalScrollBarEnabled(columns>3);
++        android.widget.LinearLayout grid=new android.widget.LinearLayout(ctx);
++        grid.setOrientation(android.widget.LinearLayout.HORIZONTAL);
++        String current=Function.loadString(ctx,buttonPref(slot),"");
++        current=current==null?"":current.trim();
++        final AlertDialog[] dialogRef={null};    // 点条目后要关自己，先留个引用
++        final android.widget.LinearLayout[] columnRef={null};
++        for(int n=0;n<order.length;n++){
++            if(n%PER_COLUMN==0){
++                columnRef[0]=new android.widget.LinearLayout(ctx);
++                columnRef[0].setOrientation(android.widget.LinearLayout.VERTICAL);
++                grid.addView(columnRef[0],new android.widget.LinearLayout.LayoutParams(-2,-2));
++            }
++            final String presetKey=keys.get(order[n]);
++            final LuaValue action=actions.get(order[n]);
++            android.widget.Button item=new android.widget.Button(ctx);
++            String label=presetLabel(action);
++            item.setText(presetKey.equals(current)?label+" ✓":label);
++            item.setAllCaps(false);
++            item.setSingleLine(true);
++            item.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
++            item.setOnClickListener(v->{
++                Function.saveString(ctx,buttonPref(slot),presetKey);
++                if(dialogRef[0]!=null)dialogRef[0].dismiss();
++                Toast.makeText(ctx,"已将点击改为 "+label,Toast.LENGTH_SHORT).show();
++                fingerprint="";refresh();
++            });
++            columnRef[0].addView(item,new android.widget.LinearLayout.LayoutParams(-1,-2));
++        }
++        hScroll.addView(grid,new android.widget.HorizontalScrollView.LayoutParams(-2,-2));
++        int pad=Math.round(12*ctx.getResources().getDisplayMetrics().density);
++        hScroll.setPadding(pad,pad/2,pad,0);
++        // 超过一屏高就纵向滚动，别把弹窗顶出屏幕
++        android.widget.ScrollView vScroll=new android.widget.ScrollView(ctx);
++        vScroll.addView(hScroll,new android.widget.ScrollView.LayoutParams(-2,-2));
++        AlertDialog dialog=new AlertDialog.Builder(ctx,ThemeManager.getDialogTheme())
++            .setTitle("长按设置 · "+buttonSlotName(slot))
++            .setView(vScroll)
++            .setPositiveButton("恢复默认",(d,which)->{
++                Function.saveString(ctx,buttonPref(slot),"");
++                Toast.makeText(ctx,"已恢复默认按钮",Toast.LENGTH_SHORT).show();
++                fingerprint="";refresh();
++            })
++            .setNegativeButton("取消",null)
++            .create();
++        dialogRef[0]=dialog;      // 点条目后要 dismiss 自己
++        dialog.show();
++    }
+     private void row(View view,int height){LayoutParams lp=new LayoutParams(-1,height);lp.bottomMargin=dimension(style,"spacing",8,0,32);body.addView(view,lp);}
+ }
