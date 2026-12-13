@@ -1,0 +1,59 @@
+diff --git a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
+--- a/app/src/main/java/com/osfans/trime/core/Rime.java
++++ b/app/src/main/java/com/osfans/trime/core/Rime.java
+@@ -347,7 +347,19 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+                     public void await(){joinRimeMaintenance();}
+                     public Boolean result(){synchronized(Rime.class){int state=getRimeMaintenanceState(operation.id);return state==NATIVE_SUCCESS?Boolean.TRUE:state==NATIVE_FAILURE?Boolean.FALSE:null;}}
+                     public String directory(){return getRimeSyncDirectory();}
+-                    public void restore(){synchronized(Rime.class){if(!closing){notifications.stage("恢复输入方案与输入会话");if(schema!=null&&!schema.startsWith("."))selectRimeSchema(schema);setRimeOption("ascii_mode",ascii);RimeProto.Status status=readCurrentStatus();cacheInitialStatus(status);publishCurrentStatus(status);emitResponse();}}}
++                    public void restore(){synchronized(Rime.class){if(!closing){
++                        // 必须先放开 syncing：selectRimeSchema 走 withRimeContext、publishCurrentStatus
++                        // 里也有 isReady() 守卫，而 isReady() 带 !syncing —— 不放掉就是自己挡自己，
++                        // 方案不重选、状态不发布，表现成「同步完成但引擎没恢复」。
++                        syncing=false;
++                        notifications.stage("恢复输入方案与输入会话");
++                        if(schema!=null&&!schema.startsWith("."))selectRimeSchema(schema);
++                        setRimeOption("ascii_mode",ascii);
++                        RimeProto.Status status=readCurrentStatus();
++                        cacheInitialStatus(status);
++                        publishCurrentStatus(status);
++                        emitResponse();
++                    }}}
+                 });}catch(RuntimeException | LinkageError e){Log.e("UserDataSync","Dictionary sync failed",e);result=new UserDataSync.Result(false,"","用户词库同步失败："+e);}finally{
+                     syncing=false;
+                     operations.finish(operation.id,result.success,result.message+(result.directory.isEmpty()?"":"\n本机同步目录："+result.directory));
+@@ -997,7 +1009,33 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+         task.started();
+         try {
+             boolean started = syncRimeUserDataForOperation(operation.id);
+-            if (started) scheduleOperationCheck(operation);
++            if (started) {
++                scheduleOperationCheck(operation);
++                // 静态路径没有实例的 Backend.restore()，也从来没人调 joinRimeMaintenance。
++                // native 里的 synchronizing_ 一旦为真，session() 就恒返回 0（见 rime_jni.cc:315），
++                // 引擎此后拿不到任何会话——同步一次，输入法就永久失效。
++                // 这里补一个收尾线程：等维护线程退出、放开 synchronizing_，恢复会话与状态。
++                final String schema = getCurrentRimeSchema();
++                final boolean ascii = getRimeOption("ascii_mode");
++                Thread restore = new Thread(() -> {
++                    try {
++                        joinRimeMaintenance();
++                        synchronized (Rime.class) {
++                            if (closing) return;
++                            if (schema != null && !schema.startsWith(".")) selectRimeSchema(schema);
++                            setRimeOption("ascii_mode", ascii);
++                            RimeProto.Status status = readCurrentStatus();
++                            cacheInitialStatus(status);
++                            publishCurrentStatus(status);
++                            emitResponse();
++                        }
++                    } catch (RuntimeException | LinkageError e) {
++                        Log.e("UserDataSync", "同步后恢复输入会话失败", e);
++                    }
++                }, "rime-sync-restore");
++                restore.setDaemon(true);
++                restore.start();
++            }
+             else operations.finish(operation.id, false, "同步未启动，引擎正在维护，请稍后重试");
+             return started;
+         } catch (RuntimeException | LinkageError e) {
