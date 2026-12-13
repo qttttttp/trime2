@@ -1,4 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
+index 3a05d06..7905b8b 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -1,5 +1,6 @@
@@ -8,18 +9,21 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
  import android.content.Context;
  import android.content.Intent;
  import android.content.res.ColorStateList;
-@@ -248,10 +249,182 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -248,10 +249,253 @@ public final class MenuKeyboardView extends LinearLayout {
              MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
              KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
 -            View tile=panelUi.tile(display.label,display.icon,display.fallback,key.getTable(),display.current,display.next,()->activate(event));
 +            final String slot=buttonSlot(event);
 +            final LuaValue picked=buttonPick(slot);
-+            String shown=display.label;
-+            if(!picked.isnil())shown=shown+" →"+presetLabel(picked);
++            // 改过点击行为后，按钮文字直接显示改后的 label，而不是「原标签 → 新标签」。
++            // 「→」那种写法在窄格子里挤成两截，长的 script 名还会把原标签截掉，
++            // 反而看不出当前到底是哪个。
++            String shown=picked.isnil()?display.label:presetLabel(picked);
++            if(shown.isEmpty())shown=display.label;
 +            View tile=panelUi.tile(shown,display.icon,display.fallback,key.getTable(),display.current,display.next,()->{
 +                LuaValue chosen=buttonPick(slot);
-+                if(chosen.isnil())activate(event);else runPreset(chosen,display.label);
++                if(chosen.isnil())activate(event);else runPreset(chosen);
 +            });
 +            if(slot!=null)tile.setOnLongClickListener(v->{if(!disposed)chooseButtonPreset(slot);return true;});
              LayoutParams lp=new LayoutParams(0,-1,1);lp.setMargins(spacing/2,0,spacing/2,0);line.addView(tile,lp);
@@ -65,30 +69,89 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +    private String presetLabel(LuaValue action){
 +        String label=action.istable()?action.get("label").optjstring(""):"";
 +        if(!label.isEmpty())return label;
++        return presetCommandName(action);
++    }
++    /** command 去掉目录和 .lua 后缀，作为没有 label 时的兜底名字。 */
++    private String presetCommandName(LuaValue action){
 +        String command=action.istable()?action.get("command").optjstring(""):"";
++        if(command.isEmpty()){
++            String send=action.istable()?action.get("send").optjstring(""):"";
++            return send;
++        }
 +        return command.replaceFirst("^.*/","").replaceFirst("\\.lua$","");
 +    }
-+    /** 与「脚本」页点击脚本一致：交给服务执行，走 function 事件。 */
-+    private void runPreset(LuaValue action,String label){
++    /**
++     * 长按列表里一行条目要显示什么：光看 label 不够。
++     *
++     * preset_keys 里同一个 label 出现多次是常态（两个「农历」、好几个「编码」），
++     * 只显示 label 根本分不清点哪个。所以把「键名 + command + option」一并给出，
++     * option 为空时省掉，避免一长串空括号。
++     *
++     * 形如：农历  LunarDate · command=nongli.lua
++     *      时间  Time · command=date · option=HH=mm=ss
++     */
++    private String presetDetail(String key,LuaValue action){
++        StringBuilder out=new StringBuilder();
++        String label=action.istable()?action.get("label").optjstring(""):"";
++        out.append(label.isEmpty()?key:label);
++        out.append("  ").append(key);
++        String command=action.istable()?action.get("command").optjstring(""):"";
++        String send=action.istable()?action.get("send").optjstring(""):"";
++        String commit=action.istable()?action.get("commit").optjstring(""):"";
++        String text=action.istable()?action.get("text").optjstring(""):"";
++        String select=action.istable()?action.get("select").optjstring(""):"";
++        String toggle=action.istable()?action.get("toggle").optjstring(""):"";
++        if(!command.isEmpty())out.append(" · command=").append(command);
++        else if(!send.isEmpty())out.append(" · send=").append(send);
++        else if(!commit.isEmpty())out.append(" · commit=").append(commit);
++        else if(!text.isEmpty())out.append(" · text=").append(text);
++        else if(!select.isEmpty())out.append(" · select=").append(select);
++        else if(!toggle.isEmpty())out.append(" · toggle=").append(toggle);
++        String option=action.istable()?action.get("option").optjstring(""):"";
++        if(!option.isEmpty())out.append(" · option=").append(option);
++        return out.toString();
++    }
++    /**
++     * 执行绑定的 preset_keys 项。
++     *
++     * 不再塞 label：Event 的表原样来自 preset_keys，塞了 label 再走 function 事件，
++     * 会让下游把它当成「带 label 的函数调用」。label 只用于菜单显示。
++     */
++    private void runPreset(LuaValue action){
 +        if(disposed||action==null||!action.istable())return;
-+        // 复制一份再塞 label：直接改 preset_keys 里的表会污染主题的原型
++        // 复制一份，避免下游改动污染主题里 preset_keys 的原型表
 +        LuaTable copy=new LuaTable();
 +        for(LuaValue key:action.checktable().keys())copy.set(key,action.get(key));
-+        copy.set("label",TextUtils.isEmpty(label)?presetLabel(action):label);
 +        close.run();service.onEvent(new Event(copy));
 +    }
 +    /**
-+     * 收集 preset_keys 里「command 指向 lua 脚本」的项，供长按挑选。
++     * 这一项能不能当按钮的点击行为用。
++     *
++     * preset_keys 里有些项只是「状态描述」，没有实际动作（既没有 command/send，
++     * 也没有 commit/text/select/toggle），点它什么都不会发生，不该出现在列表里。
++     * 反过来，只要有其中任何一个字段就算可用 —— 不限于 .lua 脚本。
++     * toggle 必须算在内：主题默认键里的「单手」「悬浮」就只有 toggle，
++     * 漏掉它会让这两项从长按列表里消失。
++     */
++    private boolean presetRunnable(LuaValue action){
++        if(!action.istable())return false;
++        for(String field:new String[]{"command","send","commit","text","select","toggle"}){
++            if(!action.get(field).optjstring("").trim().isEmpty())return true;
++        }
++        return false;
++    }
++    /**
++     * 收集 preset_keys 里所有可执行的项，供长按挑选。
 +     *
 +     * 为什么不再用 MenuResourceChoices：
 +     *   它枚举的是磁盘 scripts 目录，和键盘上真正能用的 preset_keys 不是一套；
 +     *   脚本一多，构造时要把整目录连 label 一起解析，长按明显卡顿，长列表也不好翻。
 +     *
 +     * 这里只取 preset_keys 里已经声明的项，量级小、且天然带 label，
-+     * 更贴近「键盘上能直接点的脚本」这个语义。
++     * 更贴近「键盘上能直接点的东西」这个语义。
 +     *
 +     * preset_keys 带 __index 元表（主题覆盖 + 默认主题兜底），keys() 只给本表的键。
-+     * 所以本表和 __index 原表各走一遍，否则会漏掉从默认主题继承的脚本项。
++     * 所以本表和 __index 原表各走一遍，否则会漏掉从默认主题继承的项。
 +     * 用 rawget 取元表里的原表：get 会再走一遍 __index，这里要的正是那一层。
 +     */
 +    private void collectPresetScripts(java.util.List<String> outKeys,java.util.List<LuaValue> actions,java.util.Set<String> seen){
@@ -112,16 +175,19 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +            if(name.isEmpty())continue;
 +            LuaValue action=table.rawget(key);
 +            if(!action.istable())continue;
-+            String command=action.get("command").optjstring("");
-+            // 只看 command 指向 .lua 的项：其余（run/date/deploy…）不是脚本
-+            if(!command.endsWith(".lua"))continue;
++            // 不再只收 command 以 .lua 结尾的项。
++            // preset_keys 里能用的东西远不止脚本：Date/Time/TrimeApp/Deploy/Filter_h…
++            // 全都是 command 但没有 .lua 后缀，旧过滤把它们全挡在外面，
++            // 于是长按列表里只剩寥寥几个 .lua，看着像「长按坏了」。
++            // 现在只排掉「什么都不做」的项。
++            if(!presetRunnable(action))continue;
 +            if(!seen.add("k@"+name))continue;      // 主题覆盖同名项时保留主题那份
 +            outKeys.add(name);actions.add(action);
 +        }
 +        collectPresetScripts(parentTable(table),outKeys,actions,seen);
 +    }
 +    /**
-+     * 长按按钮：从 preset_keys 里挑一个 command 指向 lua 的项来替换点击行为。
++     * 长按按钮：从 preset_keys 里挑一个可执行项来替换点击行为。
 +     * 项数多时按列铺开（每列最多 PER_COLUMN 个），避免一长条竖列表要滑半天。
 +     */
 +    private void chooseButtonPreset(String slot){
@@ -130,7 +196,7 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +        final java.util.List<LuaValue> actions=new java.util.ArrayList<>();
 +        try{collectPresetScripts(keys,actions,new java.util.LinkedHashSet<>());}
 +        catch(Throwable error){Toast.makeText(ctx,"读取 preset_keys 失败",Toast.LENGTH_SHORT).show();return;}
-+        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有 command 为 .lua 的项",Toast.LENGTH_SHORT).show();return;}
++        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有可执行的项",Toast.LENGTH_SHORT).show();return;}
 +        // 按显示名排序，找起来更快
 +        Integer[] order=new Integer[keys.size()];
 +        for(int i=0;i<order.length;i++)order[i]=i;
@@ -154,15 +220,21 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +            final String presetKey=keys.get(order[n]);
 +            final LuaValue action=actions.get(order[n]);
 +            android.widget.Button item=new android.widget.Button(ctx);
-+            String label=presetLabel(action);
-+            item.setText(presetKey.equals(current)?label+" ✓":label);
++            // 用「label  键名 · command=… · option=…」而不是光一个 label：
++            // 同 label 不同 command 的项太多（两个「农历」、好几个「编码」），
++            // 只显示 label 根本没法区分点哪个。
++            final String detail=presetDetail(presetKey,action);
++            item.setText(presetKey.equals(current)?detail+" ✓":detail);
 +            item.setAllCaps(false);
 +            item.setSingleLine(true);
++            // 条目变长了（label + 键名 + command + option），窄屏单行放不下就省略，
++            // 不要硬撑导致换行把列高撑乱。
++            item.setEllipsize(TextUtils.TruncateAt.MIDDLE);
 +            item.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
 +            item.setOnClickListener(v->{
 +                Function.saveString(ctx,buttonPref(slot),presetKey);
 +                if(dialogRef[0]!=null)dialogRef[0].dismiss();
-+                Toast.makeText(ctx,"已将点击改为 "+label,Toast.LENGTH_SHORT).show();
++                Toast.makeText(ctx,"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
 +                fingerprint="";refresh();
 +            });
 +            columnRef[0].addView(item,new android.widget.LinearLayout.LayoutParams(-1,-2));
