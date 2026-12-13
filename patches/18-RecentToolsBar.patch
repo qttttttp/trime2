@@ -1,16 +1,16 @@
 diff --git a/app/src/main/java/com/osfans/trime/PrefLauncher.java b/app/src/main/java/com/osfans/trime/PrefLauncher.java
-index 9e0d767..6b94a31 100644
+index 63ddde4..0c4fef8 100644
 --- a/app/src/main/java/com/osfans/trime/PrefLauncher.java
 +++ b/app/src/main/java/com/osfans/trime/PrefLauncher.java
 @@ -95,6 +95,7 @@ public class PrefLauncher extends Activity {
-     private HomeCardView keyboardCard;
-     private HomeCardView schemaGroupCard;
-     private HomeCardView schemaCard;
+     private ScrollView contentScroll;
+     private EditText testInput;
+     private TextView statusTitle;
 +    private RecentToolsBar recentTools; // r27.46/0.9.1：最近使用工具快捷栏
-     private boolean imeEnabled;
- 
-     // 主题、样式、键盘名称与历史方案共用一个文件读取线程。
-@@ -196,6 +197,7 @@ public class PrefLauncher extends Activity {
+     private TextView statusDetail;
+     private TextView statusAction;
+     private ImageView statusIcon;
+@@ -214,6 +215,7 @@ public class PrefLauncher extends Activity {
          super.onResume();
          LuaUtil.checkStorage(this);
          refreshStatus();
@@ -18,7 +18,7 @@ index 9e0d767..6b94a31 100644
      }
  
      @Override
-@@ -270,6 +272,9 @@ public class PrefLauncher extends Activity {
+@@ -289,6 +291,9 @@ public class PrefLauncher extends Activity {
          contentScroll.addView(content, new ScrollView.LayoutParams(-1, -2));
          root.addView(contentScroll, new LinearLayout.LayoutParams(-1, 0, 1));
          buildStatusCard();
@@ -177,10 +177,10 @@ index 0000000..94ca5aa
 +    }
 +}
 diff --git a/app/src/main/java/com/osfans/trime/ToolActivity.java b/app/src/main/java/com/osfans/trime/ToolActivity.java
-index abc073b..a522999 100644
+index 9182945..895c3fd 100644
 --- a/app/src/main/java/com/osfans/trime/ToolActivity.java
 +++ b/app/src/main/java/com/osfans/trime/ToolActivity.java
-@@ -183,6 +183,7 @@ public class ToolActivity extends ListActivity implements AdapterView.OnItemLong
+@@ -186,6 +186,7 @@ public class ToolActivity extends ListActivity implements AdapterView.OnItemLong
              mHistory.remove(text);
          mHistory.add(0, text);
          //ClipboardUtil.saveToolHistory(mHistory);

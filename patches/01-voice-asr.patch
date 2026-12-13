@@ -1,5 +1,5 @@
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 0dfe47a..a85d407 100644
+index a68b778..46aca44 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
 @@ -8,6 +8,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
@@ -48,10 +48,10 @@ index 0dfe47a..a85d407 100644
          <activity
              android:name="com.osfans.trime.PrefLauncher"
 diff --git a/app/src/main/assets/themes/default/main.lua b/app/src/main/assets/themes/default/main.lua
-index 30c7ee7..f96c4ca 100644
+index 2b56004..a568c7c 100644
 --- a/app/src/main/assets/themes/default/main.lua
 +++ b/app/src/main/assets/themes/default/main.lua
-@@ -25,14 +25,34 @@ ai_config = {
+@@ -51,14 +51,34 @@ ai_config = {
      extra_params="",--扩展参数，json字符串或table
  }
  
@@ -936,18 +936,10 @@ index ba2e2e6..579209d 100644
      }
  }
 diff --git a/app/src/main/java/com/osfans/trime/TrimeService.java b/app/src/main/java/com/osfans/trime/TrimeService.java
-index ba0eb0e..c631abf 100644
+index 7ade04c..ab602a0 100644
 --- a/app/src/main/java/com/osfans/trime/TrimeService.java
 +++ b/app/src/main/java/com/osfans/trime/TrimeService.java
-@@ -64,6 +64,7 @@ import com.osfans.trime.enums.InlineModeType;
- import com.osfans.trime.enums.WindowsPositionType;
- import com.osfans.trime.keyboard.FloatKeyboard;
- import com.osfans.trime.keyboard.ModifierState;
-+import com.osfans.trime.mlkit.MlkitModelInstaller;
- import com.osfans.trime.theme.ThemeManager;
- import com.osfans.trime.util.Function;
- import com.osfans.trime.util.HttpUtil;
-@@ -162,6 +163,8 @@ public class TrimeService extends InputMethodService {
+@@ -167,6 +167,8 @@ public class TrimeService extends InputMethodService {
      @Override
      public void onCreate() {
          super.onCreate();
@@ -955,19 +947,19 @@ index ba0eb0e..c631abf 100644
 +        // 不再需要启动时把 assets 里的 zip 复制到私有目录，去掉这段无用的 25MB IO。
          CandidatesManager.initStroke(this);
          sInstance = this;
-         ThemeManager.setTheme(Config.getTheme());
-@@ -232,6 +235,10 @@ public class TrimeService extends InputMethodService {
+         mLastConfiguration=new Configuration(getResources().getConfiguration());
+@@ -237,6 +239,10 @@ public class TrimeService extends InputMethodService {
+         mDestroyed = true;
+         if (mInputManager != null) mInputManager.unregisterInputDeviceListener(mKeyboardDevices);
          Rime.unregisterRimeMessageHandler(mMessageHandler);
-         if (mRootInputView != null) mRootInputView.dispose();
-         mHandler.removeCallbacksAndMessages(null);
 +        if (mSpeech != null) {
 +            mSpeech.destroy();
 +            mSpeech = null;
 +        }
-         unregisterClipEvents();
-         if (sInstance == this) sInstance = null;
-         try {
-@@ -319,9 +326,12 @@ public class TrimeService extends InputMethodService {
+         if (mRootInputView != null) mRootInputView.dispose();
+         mHandler.removeCallbacksAndMessages(null);
+         mKeyboardSettings.shutdownNow();
+@@ -328,9 +334,12 @@ public class TrimeService extends InputMethodService {
          super.onWindowHidden();
          if (mSoftWindowActive) ThemeManager.callFunction("onWindowHidden");
          mSoftWindowActive = false;
@@ -982,7 +974,7 @@ index ba0eb0e..c631abf 100644
      }
  
      private void clearInputComposition() {
-@@ -935,7 +945,29 @@ public class TrimeService extends InputMethodService {
+@@ -972,7 +981,29 @@ public class TrimeService extends InputMethodService {
          }
      }
  
@@ -1227,10 +1219,10 @@ index fdf2668..a18cfb0 100644
  
      public void show() {
 diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-index 8008d13..0053609 100644
+index e9b4187..27c107f 100644
 --- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
 +++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-@@ -59,6 +59,7 @@ public class ThemeManager {
+@@ -58,6 +58,7 @@ public class ThemeManager {
      private static InlineModeType mInlineModeType = null;
      private static AiClient mAiClient;
      private static AiClient mAsrClient;
@@ -1238,7 +1230,7 @@ index 8008d13..0053609 100644
  
      public static ResourceFinder getFinder() {
          return mResourceFinder;
-@@ -165,6 +166,7 @@ public class ThemeManager {
+@@ -173,6 +174,7 @@ public class ThemeManager {
          Key.presetKeys = getPresetKeys();
          loadAiClient();
          loadAsrClient();
@@ -1246,7 +1238,7 @@ index 8008d13..0053609 100644
          //Style candidate = getStyle().getStyle("candidate");
          //Rime.setRimeOption("_hide_candidate",!candidate.get("show").optboolean(true));
          //Style comment = getStyle().getStyle("candidate").getStyle("comment");
-@@ -397,7 +399,15 @@ public class ThemeManager {
+@@ -392,7 +394,15 @@ public class ThemeManager {
              return null;
          LuaValue f = mGlobals.get(s);
          if (f.isfunction()) {
@@ -1263,7 +1255,7 @@ index 8008d13..0053609 100644
          }
          return null;
      }
-@@ -433,36 +443,51 @@ public class ThemeManager {
+@@ -428,36 +438,51 @@ public class ThemeManager {
      }
  
      private static void loadAsrClient() {
@@ -1343,7 +1335,7 @@ index 8008d13..0053609 100644
      }
  
      public static AiClient getAiClient() {
-@@ -472,4 +497,51 @@ public class ThemeManager {
+@@ -467,4 +492,51 @@ public class ThemeManager {
      public static AiClient getAsrClient() {
          return mAsrClient;
      }
