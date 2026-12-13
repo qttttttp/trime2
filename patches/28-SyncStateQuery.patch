@@ -1,10 +1,10 @@
 diff --git a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
-index b91cc3f..64febb8 100644
+index 9241c71..3b25027 100644
 --- a/app/src/main/java/com/osfans/trime/core/Rime.java
 +++ b/app/src/main/java/com/osfans/trime/core/Rime.java
-@@ -1049,6 +1049,44 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
-     private static native void joinRimeMaintenance();
-     private static native String getRimeSyncDirectory();
+@@ -1092,6 +1092,44 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+         handleRimeMessage(7, new Object[]{getRimeStatus()});
+     }
  
 +    /** {@link #queryMaintenanceState()} 的返回值：维护线程仍在跑。 */
 +    public static final int MAINTENANCE_BUSY = 1;
@@ -44,9 +44,9 @@ index b91cc3f..64febb8 100644
 +
 +    private static native boolean nativeIsMaintenanceMode();
 +
-     // input
-     public static synchronized native boolean processRimeKey(
-             int keycode,
+     private static native boolean syncRimeUserDataForOperation(long operationId);
+     private static native int getRimeMaintenanceState(long operationId);
+     private static native void joinRimeMaintenance();
 diff --git a/app/src/main/jni/librime_jni/rime_jni.cc b/app/src/main/jni/librime_jni/rime_jni.cc
 index 3aeb9a9..d1a19a6 100644
 --- a/app/src/main/jni/librime_jni/rime_jni.cc
