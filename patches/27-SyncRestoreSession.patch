@@ -1,8 +1,8 @@
 diff --git a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
-index 6195f89..9241c71 100644
+index 6195f89..105cbf9 100644
 --- a/app/src/main/java/com/osfans/trime/core/Rime.java
 +++ b/app/src/main/java/com/osfans/trime/core/Rime.java
-@@ -347,7 +347,19 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+@@ -347,7 +347,22 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
                      public void await(){joinRimeMaintenance();}
                      public Boolean result(){synchronized(Rime.class){int state=getRimeMaintenanceState(operation.id);return state==NATIVE_SUCCESS?Boolean.TRUE:state==NATIVE_FAILURE?Boolean.FALSE:null;}}
                      public String directory(){return getRimeSyncDirectory();}
@@ -13,7 +13,10 @@ index 6195f89..9241c71 100644
 +                        // 方案不重选、状态不发布，表现成「同步完成但引擎没恢复」。
 +                        syncing=false;
 +                        notifications.stage("恢复输入方案与输入会话");
-+                        if(schema!=null&&!schema.startsWith("."))selectRimeSchema(schema);
++                        // 判空要严谨：空串 / 纯空白 / 以 . 开头（.default 之类占位）都不选。
++                        // 原来只判 !startsWith(".")，空串能通过 —— selectRimeSchema("") 等于
++                        // 主动把当前方案清空，表现成「同步后输入方案偏好丢了」。
++                        if(schema!=null){String s=schema.trim();if(!s.isEmpty()&&!s.startsWith("."))selectRimeSchema(s);}
 +                        setRimeOption("ascii_mode",ascii);
 +                        RimeProto.Status status=readCurrentStatus();
 +                        cacheInitialStatus(status);
@@ -23,9 +26,20 @@ index 6195f89..9241c71 100644
                  });}catch(RuntimeException | LinkageError e){Log.e("UserDataSync","Dictionary sync failed",e);result=new UserDataSync.Result(false,"","用户词库同步失败："+e);}finally{
                      syncing=false;
                      operations.finish(operation.id,result.success,result.message+(result.directory.isEmpty()?"":"\n本机同步目录："+result.directory));
-@@ -997,7 +1009,38 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+@@ -996,8 +1011,52 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+         RimeOperationController.Operation<RimeOperationNotifications> operation = operations.begin(null, true, task);
          task.started();
          try {
++            // 必须在启动同步之前采集！
++            // native 的 sync() 第一件事就是 session_.reset()（rime_jni.cc），随后
++            // synchronizing_ 为真、session() 恒返回 0。此时再 getCurrentRimeSchema()
++            // 只能拿到空串，而下面的判断是 !schema.startsWith(".") —— 空串能通过，
++            // 于是 selectRimeSchema("") 把当前方案清掉，表现成「同步后输入方案偏好丢了」。
++            // ascii_mode 同理会被读成 false。
++            // 实例路径（requestUserDataSync 的 Backend.start()）就是在同步前采集的，
++            // 这里对齐它的时序。
++            final String schema = getCurrentRimeSchema();
++            final boolean ascii = getRimeOption("ascii_mode");
              boolean started = syncRimeUserDataForOperation(operation.id);
 -            if (started) scheduleOperationCheck(operation);
 +            if (started) {
@@ -42,13 +56,16 @@ index 6195f89..9241c71 100644
 +                //   joinRimeMaintenance / selectRimeSchema / setRimeOption / readCurrentStatus 都是 static；
 +                //   状态与提交通过静态 handleRimeMessage(type, params) 广播，
 +                //   已注册的实例 handler（构造时注册的 onRimeMessage）会自行刷新 statusCached 等缓存。
-+                final String schema = getCurrentRimeSchema();
-+                final boolean ascii = getRimeOption("ascii_mode");
 +                Thread restore = new Thread(() -> {
 +                    try {
 +                        joinRimeMaintenance();
 +                        synchronized (Rime.class) {
-+                            if (schema != null && !schema.startsWith(".")) selectRimeSchema(schema);
++                            // 判空必须严谨：空串 / 纯空白 / 以 . 开头（.default 之类占位）一律不选，
++                            // 否则等于主动把用户方案换成空。
++                            if (schema != null) {
++                                String s = schema.trim();
++                                if (!s.isEmpty() && !s.startsWith(".")) selectRimeSchema(s);
++                            }
 +                            setRimeOption("ascii_mode", ascii);
 +                            broadcastCurrentStatus();
 +                            broadcastResponse();
@@ -63,7 +80,7 @@ index 6195f89..9241c71 100644
              else operations.finish(operation.id, false, "同步未启动，引擎正在维护，请稍后重试");
              return started;
          } catch (RuntimeException | LinkageError e) {
-@@ -1006,6 +1049,49 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+@@ -1006,6 +1065,49 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
          }
      }
  

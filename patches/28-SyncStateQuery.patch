@@ -1,8 +1,8 @@
 diff --git a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
-index 9241c71..3b25027 100644
+index 105cbf9..9efad24 100644
 --- a/app/src/main/java/com/osfans/trime/core/Rime.java
 +++ b/app/src/main/java/com/osfans/trime/core/Rime.java
-@@ -1092,6 +1092,44 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+@@ -1108,6 +1108,44 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
          handleRimeMessage(7, new Object[]{getRimeStatus()});
      }
  
