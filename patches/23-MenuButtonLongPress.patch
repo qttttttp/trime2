@@ -8,7 +8,7 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
  import android.content.Context;
  import android.content.Intent;
  import android.content.res.ColorStateList;
-@@ -248,10 +249,176 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -248,10 +249,182 @@ public final class MenuKeyboardView extends LinearLayout {
              MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
              KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
@@ -54,9 +54,11 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +     */
 +    private LuaValue buttonPick(String slot){
 +        if(slot==null)return LuaValue.NIL;
++        LuaValue presets=Key.presetKeys;
++        if(presets==null||!presets.istable())return LuaValue.NIL;
 +        String key=Function.loadString(getContext(),buttonPref(slot),"");
 +        if(key==null||key.trim().isEmpty())return LuaValue.NIL;
-+        LuaValue value=Key.presetKeys.get(key.trim());
++        LuaValue value=presets.get(key.trim());
 +        return value.istable()?value:LuaValue.NIL;
 +    }
 +    /** 绑定项在菜单里显示的名字：优先 label，其次去掉 .lua 的文件名。 */
@@ -182,7 +184,11 @@ diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b
 +            .setNegativeButton("取消",null)
 +            .create();
 +        dialogRef[0]=dialog;      // 点条目后要 dismiss 自己
-+        dialog.show();
++        // 输入法服务里直接 dialog.show() 没有 window token，
++        // 会抛 WindowManager.BadTokenException 让进程崩掉。
++        // 必须走上游封装：showListDialog 补 token/类型、带异常兜底，且不强制 50% 宽度
++        // （多列网格需要更宽；showDialog 会把窗宽钉死在半屏）。
++        service.showListDialog(dialog);
 +    }
      private void row(View view,int height){LayoutParams lp=new LayoutParams(-1,height);lp.bottomMargin=dimension(style,"spacing",8,0,32);body.addView(view,lp);}
  }
