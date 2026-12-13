@@ -44,9 +44,9 @@ index 59792e6..3316228 100644
 -        return getKeyboard(Rime.getCurrentRimeSchema());
 +        // 纯读：不再往 ".default" 镜像键回写，避免只读动作污染偏好。
 +        String schema = currentSchema();
-+        mKeyboard = getKeyboard(schema);
-+        Log.w("config", "getKeyboard: " + schema + ";" + mKeyboard);
-+        return mKeyboard;
++        String keyboard = getKeyboard(schema);
++        Log.w("config", "getKeyboard: " + schema + ";" + keyboard);
++        return keyboard;
      }
  
      public static String getKeyboard(String id) {
