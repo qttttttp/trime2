@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..7905b8b 100644
+index 3a05d06..686ac6a 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -1,5 +1,6 @@
@@ -9,7 +9,7 @@ index 3a05d06..7905b8b 100644
  import android.content.Context;
  import android.content.Intent;
  import android.content.res.ColorStateList;
-@@ -248,10 +249,253 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -248,10 +249,304 @@ public final class MenuKeyboardView extends LinearLayout {
              MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
              KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
@@ -81,35 +81,83 @@ index 3a05d06..7905b8b 100644
 +        return command.replaceFirst("^.*/","").replaceFirst("\\.lua$","");
 +    }
 +    /**
-+     * 长按列表里一行条目要显示什么：光看 label 不够。
++     * 长按列表条目的三行内容：标题 / command / option。
 +     *
-+     * preset_keys 里同一个 label 出现多次是常态（两个「农历」、好几个「编码」），
-+     * 只显示 label 根本分不清点哪个。所以把「键名 + command + option」一并给出，
-+     * option 为空时省掉，避免一长串空括号。
++     * 光看 label 不够：preset_keys 里同一个 label 出现多次是常态
++     * （两个「农历」、好几个「编码」），分不清点哪个。
++     * 标题行给「label + 键名」，下面两行小字分别给 command 和 option。
 +     *
-+     * 形如：农历  LunarDate · command=nongli.lua
-+     *      时间  Time · command=date · option=HH=mm=ss
++     * 拆成三个方法而不是拼一个字符串，是因为要分行、分行不同字号，
++     * 拼在一起再拆容易在 label 里带空格时切错。
 +     */
-+    private String presetDetail(String key,LuaValue action){
-+        StringBuilder out=new StringBuilder();
++    private String presetTitle(String key,LuaValue action){
 +        String label=action.istable()?action.get("label").optjstring(""):"";
-+        out.append(label.isEmpty()?key:label);
-+        out.append("  ").append(key);
-+        String command=action.istable()?action.get("command").optjstring(""):"";
-+        String send=action.istable()?action.get("send").optjstring(""):"";
-+        String commit=action.istable()?action.get("commit").optjstring(""):"";
-+        String text=action.istable()?action.get("text").optjstring(""):"";
-+        String select=action.istable()?action.get("select").optjstring(""):"";
-+        String toggle=action.istable()?action.get("toggle").optjstring(""):"";
-+        if(!command.isEmpty())out.append(" · command=").append(command);
-+        else if(!send.isEmpty())out.append(" · send=").append(send);
-+        else if(!commit.isEmpty())out.append(" · commit=").append(commit);
-+        else if(!text.isEmpty())out.append(" · text=").append(text);
-+        else if(!select.isEmpty())out.append(" · select=").append(select);
-+        else if(!toggle.isEmpty())out.append(" · toggle=").append(toggle);
-+        String option=action.istable()?action.get("option").optjstring(""):"";
-+        if(!option.isEmpty())out.append(" · option=").append(option);
-+        return out.toString();
++        String title=label.trim().isEmpty()?key:(label+"  "+key);
++        return title;
++    }
++    private String presetCommand(LuaValue action){
++        return action.istable()?action.get("command").optjstring("").trim():"";
++    }
++    private String presetOption(LuaValue action){
++        return action.istable()?action.get("option").optjstring("").trim():"";
++    }
++    /**
++     * 长按列表条目：三行，标题正常字号，command / option 小字灰色。
++     *
++     * 用 LinearLayout 而不是 Button 的 setText，是因为 Button 只能一行一段文字；
++     * 这里要「第一行 label、第二行 command、第三行 option」且后两行更小。
++     * 点击仍然走整块 LinearLayout，点哪一行都算选中。
++     */
++    private View presetItem(final String presetKey,final LuaValue action,final boolean active,final Runnable onPick){
++        Context ctx=getContext();
++        LinearLayout box=new LinearLayout(ctx);
++        box.setOrientation(LinearLayout.VERTICAL);
++        box.setGravity(Gravity.CENTER_VERTICAL);
++        int padH=dp(12),padV=dp(6);
++        box.setPadding(padH,padV,padH,padV);
++        box.setMinimumWidth(dp(150));
++
++        KeyStyle base=face("key");
++        KeyStyle boxFace=style.getStyle("key");
++        int mainColor=base.getTextColor();
++        // 小字统一取主文字色再降透明度，不另找主题字段——主题不一定定义次要色
++        int subColor=(mainColor&0x00FFFFFF)|0x99000000;
++
++        TextView title=new TextView(ctx);
++        title.setText(active?presetTitle(presetKey,action)+" ✓":presetTitle(presetKey,action));
++        title.setTextColor(mainColor);
++        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(11,Math.min(28,base.getTextSize()*0.72f)));
++        title.setTypeface(base.getFont());
++        title.setSingleLine(true);
++        title.setEllipsize(TextUtils.TruncateAt.END);
++        title.setIncludeFontPadding(false);
++        box.addView(title,new LinearLayout.LayoutParams(-1,-2));
++
++        String command=presetCommand(action);
++        if(!command.isEmpty())box.addView(subLine("command: "+command,base,subColor),subParams(dp(2)));
++        String option=presetOption(action);
++        if(!option.isEmpty())box.addView(subLine("option: "+option,base,subColor),subParams(dp(1)));
++        // 复用 clickable()：它已经把「按下态背景 + 阴影 + 可点/可聚焦」处理好了，
++        // 自己再拼一遍 StateListDrawable 容易和按键样式对不上。
++        clickable(box,boxFace,onPick);
++        return box;
++    }
++    /** 条目里的小字行：command / option 专用，比标题小一半左右，颜色已降透明度。 */
++    private TextView subLine(String value,KeyStyle base,int color){
++        TextView line=new TextView(getContext());
++        line.setText(value);
++        line.setTextColor(color);
++        line.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(9,Math.min(18,base.getTextSize()*0.42f)));
++        line.setTypeface(base.getFont());
++        line.setSingleLine(true);
++        line.setEllipsize(TextUtils.TruncateAt.MIDDLE);
++        line.setIncludeFontPadding(false);
++        return line;
++    }
++    private LinearLayout.LayoutParams subParams(int topMargin){
++        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
++        lp.topMargin=topMargin;
++        return lp;
 +    }
 +    /**
 +     * 执行绑定的 preset_keys 项。
@@ -125,20 +173,22 @@ index 3a05d06..7905b8b 100644
 +        close.run();service.onEvent(new Event(copy));
 +    }
 +    /**
-+     * 这一项能不能当按钮的点击行为用。
++     * 这一项能不能当按钮的点击行为用：**只收 command 是 lua 脚本的项**。
 +     *
-+     * preset_keys 里有些项只是「状态描述」，没有实际动作（既没有 command/send，
-+     * 也没有 commit/text/select/toggle），点它什么都不会发生，不该出现在列表里。
-+     * 反过来，只要有其中任何一个字段就算可用 —— 不限于 .lua 脚本。
-+     * toggle 必须算在内：主题默认键里的「单手」「悬浮」就只有 toggle，
-+     * 漏掉它会让这两项从长按列表里消失。
++     * command 里混着两类完全不同的东西：
++     *   - 内建指令：date / run / filter / deploy / sync / gpt / web_search …
++     *   - Lua 脚本：nongli.lua 这类，由脚本目录里的文件执行
++     *
++     * 这个列表的语义是「按钮的点击行为」，要的是后者。内建指令大多是带
++     * option 参数的工具（Filter_h 的 option="h"、Date 的 option="yyyy-MM-dd"），
++     * 拿来当剪贴板按钮的点击行为没有意义，铺满列表反而挑不到想要的脚本。
++     *
++     * 只认 .lua 后缀，与主题里 command="nongli.lua" 的写法一致。
 +     */
 +    private boolean presetRunnable(LuaValue action){
 +        if(!action.istable())return false;
-+        for(String field:new String[]{"command","send","commit","text","select","toggle"}){
-+            if(!action.get(field).optjstring("").trim().isEmpty())return true;
-+        }
-+        return false;
++        String command=action.get("command").optjstring("").trim();
++        return command.endsWith(".lua");
 +    }
 +    /**
 +     * 收集 preset_keys 里所有可执行的项，供长按挑选。
@@ -188,7 +238,8 @@ index 3a05d06..7905b8b 100644
 +    }
 +    /**
 +     * 长按按钮：从 preset_keys 里挑一个可执行项来替换点击行为。
-+     * 项数多时按列铺开（每列最多 PER_COLUMN 个），避免一长条竖列表要滑半天。
++     * 只列 command 为 .lua 的项。项数多时按列铺开
++     * （每列个数按屏幕可用高度算，见 PER_COLUMN），避免一长条竖列表要滑半天。
 +     */
 +    private void chooseButtonPreset(String slot){
 +        final Context ctx=getContext();
@@ -196,12 +247,16 @@ index 3a05d06..7905b8b 100644
 +        final java.util.List<LuaValue> actions=new java.util.ArrayList<>();
 +        try{collectPresetScripts(keys,actions,new java.util.LinkedHashSet<>());}
 +        catch(Throwable error){Toast.makeText(ctx,"读取 preset_keys 失败",Toast.LENGTH_SHORT).show();return;}
-+        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有可执行的项",Toast.LENGTH_SHORT).show();return;}
++        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有 command 为 .lua 的项",Toast.LENGTH_SHORT).show();return;}
 +        // 按显示名排序，找起来更快
 +        Integer[] order=new Integer[keys.size()];
 +        for(int i=0;i<order.length;i++)order[i]=i;
 +        java.util.Arrays.sort(order,(a,b)->presetLabel(actions.get(a)).compareTo(presetLabel(actions.get(b))));
-+        final int PER_COLUMN=8;
++        // 条目现在是三行（标题 + command + option），比原来的单行 Button 高不少。
++        // 固定 8 个一列会超出屏幕，按可用高度算一列能放几个。
++        int itemHeight=dp(56);
++        int availHeight=(int)(getResources().getDisplayMetrics().heightPixels*0.55f);
++        final int PER_COLUMN=Math.max(3,availHeight/Math.max(1,itemHeight));
 +        int columns=(keys.size()+PER_COLUMN-1)/PER_COLUMN;
 +        final android.widget.HorizontalScrollView hScroll=new android.widget.HorizontalScrollView(ctx);
 +        hScroll.setHorizontalScrollBarEnabled(columns>3);
@@ -215,23 +270,19 @@ index 3a05d06..7905b8b 100644
 +            if(n%PER_COLUMN==0){
 +                columnRef[0]=new android.widget.LinearLayout(ctx);
 +                columnRef[0].setOrientation(android.widget.LinearLayout.VERTICAL);
++                // 三行条目需要比单行 Button 更宽，否则 command/option 一起被截断。
++                // 设最小宽度而不是固定宽度：内容短时列不会白占地方，长时可以横向滚动。
++                columnRef[0].setMinimumWidth(dp(200));
 +                grid.addView(columnRef[0],new android.widget.LinearLayout.LayoutParams(-2,-2));
 +            }
 +            final String presetKey=keys.get(order[n]);
 +            final LuaValue action=actions.get(order[n]);
-+            android.widget.Button item=new android.widget.Button(ctx);
-+            // 用「label  键名 · command=… · option=…」而不是光一个 label：
-+            // 同 label 不同 command 的项太多（两个「农历」、好几个「编码」），
-+            // 只显示 label 根本没法区分点哪个。
-+            final String detail=presetDetail(presetKey,action);
-+            item.setText(presetKey.equals(current)?detail+" ✓":detail);
-+            item.setAllCaps(false);
-+            item.setSingleLine(true);
-+            // 条目变长了（label + 键名 + command + option），窄屏单行放不下就省略，
-+            // 不要硬撑导致换行把列高撑乱。
-+            item.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-+            item.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
-+            item.setOnClickListener(v->{
++            final boolean active=presetKey.equals(current);
++            // 三行条目：标题 + command 小字 + option 小字。
++            // 分行显示而不是挤一行，是因为 command/option 往往很长
++            // （option 里常有 URL 或 yyyy-MM-dd 这种格式串），
++            // 一行放不下只能截断，就失去显示它们的意义了。
++            View item=presetItem(presetKey,action,active,()->{
 +                Function.saveString(ctx,buttonPref(slot),presetKey);
 +                if(dialogRef[0]!=null)dialogRef[0].dismiss();
 +                Toast.makeText(ctx,"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
