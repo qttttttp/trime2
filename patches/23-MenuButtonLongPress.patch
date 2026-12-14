@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..686ac6a 100644
+index 3a05d06..a331518 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -1,5 +1,6 @@
@@ -9,7 +9,7 @@ index 3a05d06..686ac6a 100644
  import android.content.Context;
  import android.content.Intent;
  import android.content.res.ColorStateList;
-@@ -248,10 +249,304 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -248,10 +249,307 @@ public final class MenuKeyboardView extends LinearLayout {
              MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
              KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
@@ -117,8 +117,11 @@ index 3a05d06..686ac6a 100644
 +        box.setPadding(padH,padV,padH,padV);
 +        box.setMinimumWidth(dp(150));
 +
++        // 注意：style.getStyle(...) 返回的是 Style（整组样式），不是 KeyStyle。
++        // face(...) 才是取 KeyStyle 的那个（内部 new KeyStyle(style.getStyle(name).getTable())）。
++        // 这里两个都要：base 给文字颜色/字号/字体，boxStyle 给 clickable() 要的 Style。
 +        KeyStyle base=face("key");
-+        KeyStyle boxFace=style.getStyle("key");
++        Style boxStyle=style.getStyle("key");
 +        int mainColor=base.getTextColor();
 +        // 小字统一取主文字色再降透明度，不另找主题字段——主题不一定定义次要色
 +        int subColor=(mainColor&0x00FFFFFF)|0x99000000;
@@ -139,7 +142,7 @@ index 3a05d06..686ac6a 100644
 +        if(!option.isEmpty())box.addView(subLine("option: "+option,base,subColor),subParams(dp(1)));
 +        // 复用 clickable()：它已经把「按下态背景 + 阴影 + 可点/可聚焦」处理好了，
 +        // 自己再拼一遍 StateListDrawable 容易和按键样式对不上。
-+        clickable(box,boxFace,onPick);
++        clickable(box,boxStyle,onPick);
 +        return box;
 +    }
 +    /** 条目里的小字行：command / option 专用，比标题小一半左右，颜色已降透明度。 */
