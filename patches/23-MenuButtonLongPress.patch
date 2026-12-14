@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..a331518 100644
+index 3a05d06..ee42dc7 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -1,5 +1,6 @@
@@ -9,12 +9,33 @@ index 3a05d06..a331518 100644
  import android.content.Context;
  import android.content.Intent;
  import android.content.res.ColorStateList;
-@@ -248,10 +249,307 @@ public final class MenuKeyboardView extends LinearLayout {
-             MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
+@@ -66,7 +67,7 @@ public final class MenuKeyboardView extends LinearLayout {
+         MenuPanelUi.allowShadows(this);
+         setContentDescription("输入法菜单");
+         style=new Style(MenuStyle.resolve(ThemeManager.getStyle().getTable()));
+-        menuOptions=MenuKeyState.toggles(style.get("keys"),Key.presetKeys);
++        menuOptions=MenuKeyState.toggles(style.get("keys"),presetTable());
+         panelUi=new MenuPanelUi(context,style.getTable(),new MenuPanelUi.Media(){
+             public void icon(TextView target,String name,int color,int pixels){LuaTable table=new LuaTable();table.set("text_color",color);table.set("text_size",pixels/getResources().getDisplayMetrics().density);CharSequence span=new KeyStyle(table).getSpan(name);if(span instanceof Spanned)target.setText(span);}
+             public void background(View target,String name){File file=Config.findStyleMedia(name,"images");if(file!=null)target.setBackground(new com.androlua.LuaBitmapDrawable(file.getAbsolutePath()));}
+@@ -240,18 +241,420 @@ public final class MenuKeyboardView extends LinearLayout {
+         int spacing=dimension(style,"spacing",8,0,32),height=dimension(style,"item_height",64,44,160);
+         LinearLayout line=null;int count=0;
+         for(int i=1;i<=keys.length();i++){
+-            final LuaValue entry=keys.get(i);Event event;
++            // event 会被下面的点击 lambda 捕获，必须是 final：JDK8 的 effectively-final
++            // 要求变量只赋值一次，而它在 try 里赋值、外面还要用，显式写 final 最稳。
++            final LuaValue entry=keys.get(i);final Event event;
+             try{LuaValue click=entry.istable()?entry.get("click"):LuaValue.NIL;event=click.isnil()?(entry.istable()?new Event(entry):new Event(entry.tojstring())):click.istable()?new Event(click):new Event(click.tojstring());}catch(Exception e){continue;}
+             if(count++%columns==0){line=new LinearLayout(getContext());MenuPanelUi.allowShadows(line);row(line,height);}
+             String fallback=toggleEvent(event)?"按钮 "+i:event.getLabel();
+             if(fallback==null||fallback.isEmpty())fallback="按钮 "+i;
+-            MenuKeyState.Display display=MenuKeyState.resolve(entry,Key.presetKeys,fallback,snapshot::option);
++            MenuKeyState.Display display=MenuKeyState.resolve(entry,presetTable(),fallback,snapshot::option);
              KeyStyle key=face("key");LuaValue named=entry.istable()?entry.get("style"):LuaValue.NIL;
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
 -            View tile=panelUi.tile(display.label,display.icon,display.fallback,key.getTable(),display.current,display.next,()->activate(event));
-+            final String slot=buttonSlot(event);
++            final String slot=buttonSlot(event,entry);
 +            final LuaValue picked=buttonPick(slot);
 +            // 改过点击行为后，按钮文字直接显示改后的 label，而不是「原标签 → 新标签」。
 +            // 「→」那种写法在窄格子里挤成两截，长的 script 名还会把原标签截掉，
@@ -33,13 +54,37 @@ index 3a05d06..a331518 100644
 +    /**
 +     * 菜单里可以用长按改点击行为的四个按钮（与主题默认标签一致）。
 +     * 只有这四类会挂长按监听，避免误改其它键。
++     *
++     * 判据分两步，第二步是这次修「长按弹不出来」的关键：
++     *
++     * ① 先看 Event 自己解析出来的 select/option/code。
++     * ② 解析不出来时，**回到主题里那条原始配置**再解析一次。
++     *
++     * 为什么需要 ②：菜单 keys 里的每一项都可能是字符串引用，
++     * 例如 `menu.keys = { "Keyboard_clipboard" }`。这种写法要靠
++     * Event(String) 去 Key.presetKeys 里查表才能拿到 select，
++     * 而 19 号把 presetKeys 改成惰性填充之后，只要 setTheme() 没跑完
++     * （或主题脚本先 bindClass(Key) 触发 clinit），它就是一张空表——
++     * select 解析成空串，slot 为 null，长按监听**根本不会被挂上**。
++     * 于是用户按下去毫无反应，连 Toast 都没有，正是当前的现象。
++     *
++     * ② 用 MenuKeyState.action() 从原始 entry 里取出真实的表，
++     * 它是上游给菜单统一做「字符串引用 → 实际表」解析的地方，比按 label 反查可靠。
 +     */
-+    private String buttonSlot(Event event){
-+        String select=event.getSelect();
++    private String buttonSlot(Event event,LuaValue entry){
++        String slot=buttonSlotOf(event.getSelect(),event.getOption(),event.getCode());
++        if(slot!=null)return slot;
++        LuaValue action=MenuKeyState.action(entry,presetTable());
++        if(!action.istable())return null;
++        return buttonSlotOf(action.get("select").optjstring(""),action.get("option").optjstring(""),
++                new Event(action).getCode());
++    }
++    /** 由 select / option / code 三元组判定 slot，两处调用共用同一套规则。 */
++    private String buttonSlotOf(String select,String option,int code){
 +        if("clipboard".equals(select))return "clipboard";
 +        if("phrase".equals(select))return "phrase";
 +        if("symbols".equals(select)||"symbols_ext".equals(select))return "symbols";
-+        if(event.getCode()==KeyEvent.KEYCODE_SETTINGS&&"scripts".equals(event.getOption()))return "scripts";
++        if(code==KeyEvent.KEYCODE_SETTINGS&&"scripts".equals(option))return "scripts";
 +        return null;
 +    }
 +    private String buttonPref(String slot){return "menu_button_script_"+slot;}
@@ -58,7 +103,7 @@ index 3a05d06..a331518 100644
 +     */
 +    private LuaValue buttonPick(String slot){
 +        if(slot==null)return LuaValue.NIL;
-+        LuaValue presets=Key.presetKeys;
++        LuaValue presets=presetTable();
 +        if(presets==null||!presets.istable())return LuaValue.NIL;
 +        String key=Function.loadString(getContext(),buttonPref(slot),"");
 +        if(key==null||key.trim().isEmpty())return LuaValue.NIL;
@@ -145,6 +190,24 @@ index 3a05d06..a331518 100644
 +        clickable(box,boxStyle,onPick);
 +        return box;
 +    }
++    /**
++     * 三行条目渲染失败时的兜底：单行 Button。
++     *
++     * 这就是 265 版用的写法（用户实测能正常弹出），
++     * 只用 Button + setText，不碰 KeyStyle 的字号/字体/背景，
++     * 因此不会再因为主题里某个字段缺值而抛异常。
++     * 样式略朴素，但「列表能出来」比「好看但出不来」重要。
++     */
++    private View fallbackItem(Context ctx,final String presetKey,LuaValue action,final Runnable onPick){
++        android.widget.Button item=new android.widget.Button(ctx);
++        String label=presetLabel(action);
++        item.setText(label==null||label.isEmpty()?presetKey:label);
++        item.setAllCaps(false);
++        item.setSingleLine(true);
++        item.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
++        item.setOnClickListener(v->onPick.run());
++        return item;
++    }
 +    /** 条目里的小字行：command / option 专用，比标题小一半左右，颜色已降透明度。 */
 +    private TextView subLine(String value,KeyStyle base,int color){
 +        TextView line=new TextView(getContext());
@@ -208,7 +271,7 @@ index 3a05d06..a331518 100644
 +     * 用 rawget 取元表里的原表：get 会再走一遍 __index，这里要的正是那一层。
 +     */
 +    private void collectPresetScripts(java.util.List<String> outKeys,java.util.List<LuaValue> actions,java.util.Set<String> seen){
-+        collectPresetScripts(Key.presetKeys,outKeys,actions,seen);
++        collectPresetScripts(presetTable(),outKeys,actions,seen);
 +    }
 +    /**
 +     * 取 __index 指向的原表；不在这里标记 visited。
@@ -240,6 +303,36 @@ index 3a05d06..a331518 100644
 +        collectPresetScripts(parentTable(table),outKeys,actions,seen);
 +    }
 +    /**
++     * 菜单里真正可用的 preset_keys 表。
++     *
++     * 19 号把 Key.<clinit> 里的 ThemeManager.getPresetKeys() 改成了 new LuaTable()：
++     * 目的是避免编译期 luajava.bindClass(Key) 触发 clinit 回环导致进程 FATAL。
++     * 代价是——只要 setTheme() 没跑完（或它抛了异常、或主题脚本里 Key 先被绑定），
++     * Key.presetKeys 就一直是那张空表，菜单和长按全都拿不到任何项。
++     *
++     * 所以这里补一层惰性兜底：表为空时向 ThemeManager 再要一次。
++     * getPresetKeys() 是纯数据读取（把 themes/default/main.lua 跑在独立 env 里，
++     * __index 指向已就绪的 mGlobals），不碰键盘、不碰 Rime，与 setTheme 末尾那次等价。
++     */
++    private LuaValue presetTable(){
++        LuaValue table=Key.presetKeys;
++        if(hasEntries(table))return table;
++        // 兜底结果缓存一份：菜单刷新很频繁，不能每次都去跑一遍主题脚本。
++        // 主题切换时 ThemeManager 会重设 Key.presetKeys，那时自然命中上面的分支。
++        if(hasEntries(cachedPreset))return cachedPreset;
++        try{
++            LuaValue fallback=ThemeManager.getPresetKeys();
++            if(hasEntries(fallback)){cachedPreset=fallback;return fallback;}
++        }catch(Throwable ignored){}
++        return table;
++    }
++    /** presetTable() 的兜底缓存，避免空表时反复执行主题脚本。 */
++    private LuaValue cachedPreset=LuaValue.NIL;
++    /** 表里有没有至少一个键（length() 遇到空洞会误判，用 keys() 更准）。 */
++    private boolean hasEntries(LuaValue table){
++        return table!=null&&table.istable()&&table.checktable().keys().length>0;
++    }
++    /**
 +     * 长按按钮：从 preset_keys 里挑一个可执行项来替换点击行为。
 +     * 只列 command 为 .lua 的项。项数多时按列铺开
 +     * （每列个数按屏幕可用高度算，见 PER_COLUMN），避免一长条竖列表要滑半天。
@@ -249,8 +342,30 @@ index 3a05d06..a331518 100644
 +        final java.util.List<String> keys=new java.util.ArrayList<>();
 +        final java.util.List<LuaValue> actions=new java.util.ArrayList<>();
 +        try{collectPresetScripts(keys,actions,new java.util.LinkedHashSet<>());}
-+        catch(Throwable error){Toast.makeText(ctx,"读取 preset_keys 失败",Toast.LENGTH_SHORT).show();return;}
-+        if(keys.isEmpty()){Toast.makeText(ctx,"preset_keys 里没有 command 为 .lua 的项",Toast.LENGTH_SHORT).show();return;}
++        catch(Throwable error){Toast.makeText(ctx,"读取 preset_keys 失败："+error,Toast.LENGTH_LONG).show();return;}
++        if(keys.isEmpty()){
++            // 三种空法要分开报，否则永远不知道卡在哪一步：
++            //   ① presetKeys 整张表是空的 -> 主题没加载出来
++            //   ② 表有项但没有 .lua    -> 主题里确实没写脚本项
++            //   ③ 有 .lua 项却被过滤    -> 过滤条件写错了
++            LuaValue table=presetTable();
++            String why;
++            if(!hasEntries(table))why="preset_keys 为空（主题可能尚未加载完成，请重新打开菜单）";
++            else{
++                int total=0,scripts=0;
++                for(LuaValue name:table.checktable().keys()){
++                    LuaValue action=table.rawget(name);
++                    if(!action.istable())continue;
++                    total++;
++                    if(action.get("command").optjstring("").trim().endsWith(".lua"))scripts++;
++                }
++                why=scripts>0
++                    ? "收集脚本异常：preset_keys 有 "+total+" 项、其中 "+scripts+" 个 .lua，但一个都没收进来"
++                    : "preset_keys 有 "+total+" 项，但没有 command 以 .lua 结尾的项";
++            }
++            Toast.makeText(ctx,why,Toast.LENGTH_LONG).show();
++            return;
++        }
 +        // 按显示名排序，找起来更快
 +        Integer[] order=new Integer[keys.size()];
 +        for(int i=0;i<order.length;i++)order[i]=i;
@@ -285,12 +400,18 @@ index 3a05d06..a331518 100644
 +            // 分行显示而不是挤一行，是因为 command/option 往往很长
 +            // （option 里常有 URL 或 yyyy-MM-dd 这种格式串），
 +            // 一行放不下只能截断，就失去显示它们的意义了。
-+            View item=presetItem(presetKey,action,active,()->{
++            final Runnable onPick=()->{
 +                Function.saveString(ctx,buttonPref(slot),presetKey);
 +                if(dialogRef[0]!=null)dialogRef[0].dismiss();
 +                Toast.makeText(ctx,"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
 +                fingerprint="";refresh();
-+            });
++            };
++            // 条目渲染必须自带兜底：showListDialog() 会 catch 掉 dialog.show() 的异常，
++            // 只要构造 View 时抛一次，整个对话框就静默失败——表现正是「长按毫无反应」。
++            // 这里退化成 265 版那种单行 Button（已验证可用），至少列表还能出来。
++            View item;
++            try{item=presetItem(presetKey,action,active,onPick);}
++            catch(Throwable error){item=fallbackItem(ctx,presetKey,action,onPick);}
 +            columnRef[0].addView(item,new android.widget.LinearLayout.LayoutParams(-1,-2));
 +        }
 +        hScroll.addView(grid,new android.widget.HorizontalScrollView.LayoutParams(-2,-2));
@@ -299,22 +420,25 @@ index 3a05d06..a331518 100644
 +        // 超过一屏高就纵向滚动，别把弹窗顶出屏幕
 +        android.widget.ScrollView vScroll=new android.widget.ScrollView(ctx);
 +        vScroll.addView(hScroll,new android.widget.ScrollView.LayoutParams(-2,-2));
-+        AlertDialog dialog=new AlertDialog.Builder(ctx,ThemeManager.getDialogTheme())
-+            .setTitle("长按设置 · "+buttonSlotName(slot))
-+            .setView(vScroll)
-+            .setPositiveButton("恢复默认",(d,which)->{
-+                Function.saveString(ctx,buttonPref(slot),"");
-+                Toast.makeText(ctx,"已恢复默认按钮",Toast.LENGTH_SHORT).show();
-+                fingerprint="";refresh();
-+            })
-+            .setNegativeButton("取消",null)
-+            .create();
-+        dialogRef[0]=dialog;      // 点条目后要 dismiss 自己
-+        // 输入法服务里直接 dialog.show() 没有 window token，
-+        // 会抛 WindowManager.BadTokenException 让进程崩掉。
-+        // 必须走上游封装：showListDialog 补 token/类型、带异常兜底，且不强制 50% 宽度
-+        // （多列网格需要更宽；showDialog 会把窗宽钉死在半屏）。
-+        service.showListDialog(dialog);
++        // 建窗 + 显示整体兜住：showListDialog() 会把 dialog.show() 的异常吞掉，
++        // 建窗阶段抛错则完全不经过它，同样表现为「按了没反应」。
++        // 这里把真实原因报出来，真机再出问题至少知道卡在哪一步。
++        try{
++            AlertDialog dialog=new AlertDialog.Builder(ctx,ThemeManager.getDialogTheme())
++                .setTitle("长按设置 · "+buttonSlotName(slot))
++                .setView(vScroll)
++                .setPositiveButton("恢复默认",(d,which)->{
++                    Function.saveString(ctx,buttonPref(slot),"");
++                    Toast.makeText(ctx,"已恢复默认按钮",Toast.LENGTH_SHORT).show();
++                    fingerprint="";refresh();
++                })
++                .setNegativeButton("取消",null)
++                .create();
++            dialogRef[0]=dialog;      // 点条目后要 dismiss 自己
++            service.showListDialog(dialog);
++        }catch(Throwable error){
++            Toast.makeText(ctx,"长按弹窗失败："+error,Toast.LENGTH_LONG).show();
++        }
 +    }
      private void row(View view,int height){LayoutParams lp=new LayoutParams(-1,height);lp.bottomMargin=dimension(style,"spacing",8,0,32);body.addView(view,lp);}
  }
