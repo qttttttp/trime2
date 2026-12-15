@@ -1,16 +1,7 @@
 diff --git a/app/src/main/java/com/osfans/trime/Config.java b/app/src/main/java/com/osfans/trime/Config.java
-index 59792e6..3316228 100644
 --- a/app/src/main/java/com/osfans/trime/Config.java
 +++ b/app/src/main/java/com/osfans/trime/Config.java
-@@ -12,6 +12,7 @@ import static android.content.res.Configuration.UI_MODE_NIGHT_YES;
- import android.content.SharedPreferences;
- import android.os.Build;
- import android.os.Environment;
-+import android.text.TextUtils;
- import android.util.Log;
- import android.view.Gravity;
- 
-@@ -339,8 +340,38 @@ public class Config {
+@@ -359,8 +359,38 @@
          return "null";
      }
  
@@ -50,7 +41,7 @@ index 59792e6..3316228 100644
      }
  
      public static String getKeyboard(String id) {
-@@ -371,16 +402,24 @@ public class Config {
+@@ -391,16 +421,24 @@
          setKeyboard(s, getKeyboardState());
      }
  
@@ -78,10 +69,9 @@ index 59792e6..3316228 100644
  
      public static void clearKeyboard(KeyboardState state) {
 diff --git a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
-index a23aadf..5493b86 100644
 --- a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
 +++ b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
-@@ -44,7 +44,7 @@ public class KeyboardDialog {
+@@ -44,7 +44,7 @@
      public KeyboardDialog(Context context, KeyboardState state, Runnable saved) {
          this.context = context; this.state = state; this.saved = saved;
          theme = new File(Config.getThemeDir(Config.getTheme(state)));

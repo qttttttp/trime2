@@ -1,11 +1,12 @@
 diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-index e9b4187..d86d924 100644
 --- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
 +++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-@@ -141,6 +141,51 @@ public class ThemeManager {
+@@ -141,6 +141,51 @@
+     public static void setTheme(String name) {
+         Config.setTheme(name);
          loadTheme(name);
-     }
- 
++    }
++
 +    /**
 +     * 「主题/样式已更新，如果显示异常请清理补丁」这句提示的触发条件是：
 +     * sidecar 补丁头部记录的 base 文件 SHA-256 与当前 base 不一致。
@@ -49,44 +50,24 @@ index e9b4187..d86d924 100644
 +        if (cut < 0 || (cut2 >= 0 && cut2 < cut)) cut = cut2;
 +        String themeName = cut < 0 ? rest : rest.substring(0, cut);
 +        return "default".equals(themeName);
-+    }
-+
+     }
+ 
      /** Reloading inherited settings must never turn them into explicit overrides. */
-     public static void loadTheme(String name) {
-         mStyle = null;
-@@ -150,13 +195,14 @@ public class ThemeManager {
-         mGlobals = JsePlatform.standardGlobals();
-         mGlobals.finder = mResourceFinder;
+@@ -219,7 +264,7 @@
+         chunk.call();
          try {
--            File base = new File(Config.getThemeDir(name), "main.lua");
--            if (!base.isFile()) base = new File("main.lua");
-+            File baseFile = new File(Config.getThemeDir(name), "main.lua");
-+            if (!baseFile.isFile()) baseFile = new File("main.lua");
-+            final File base = baseFile;
-             LuaValue func = mGlobals.loadfilex(base.isFile() ? base.getAbsolutePath() : "main.lua");
-             if (func.isfunction()) {
-                 func.call();
-                 try { LuaPatchManager.applyFile(mGlobals, mGlobals, base,
--                        () -> sendMsg(LuaPatchManager.updateMessage("主题"))); }
-+                        () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("主题")); }); }
-                 catch (Exception e) { sendMsg("主题补丁: " + e); }
-             } else {
-                 sendMsg("setTheme " + func.tojstring());
-@@ -204,13 +250,14 @@ public class ThemeManager {
-         mColor.setmetatable(mt);
-         String path = "styles/" + name + "/main.lua";
-         try {
--            File base = new File(Config.getStyleDir(name), "main.lua");
--            if (!base.isFile()) base = new File(path);
-+            File baseFile = new File(Config.getStyleDir(name), "main.lua");
-+            if (!baseFile.isFile()) baseFile = new File(path);
-+            final File base = baseFile;
-             LuaValue func = mGlobals.loadfilex(base.isFile() ? base.getAbsolutePath() : path, mColor);
-             if (func.isfunction()) {
-                 func.call();
-                 try { LuaPatchManager.applyFile(mGlobals, mColor, base,
--                        () -> sendMsg(LuaPatchManager.updateMessage("样式"))); }
-+                        () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("样式")); }); }
-                 catch (Exception e) { sendMsg("配色补丁: " + e); }
-                 return;
-             } else {
+             LuaPatchManager.applyFile(globals, globals, base,
+-                    () -> sendMsg(LuaPatchManager.updateMessage("主题")));
++                    () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("主题")); });
+         } catch (Exception patchError) {
+             // Discard a partially applied patch and reload only the base theme.
+             sendMsg("主题补丁已忽略：" + patchError);
+@@ -282,7 +327,7 @@
+         if (localFile) {
+             try {
+                 LuaPatchManager.applyFile(mGlobals, color, base,
+-                        () -> sendMsg(LuaPatchManager.updateMessage("样式")));
++                        () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("样式")); });
+             } catch (Exception patchError) {
+                 // Style patches execute arbitrary Lua edits. Re-evaluate the
+                 // base into a clean table so a failed patch cannot leak its
