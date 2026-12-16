@@ -1,8 +1,8 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..2aebd33 100644
+index 3a05d06..42c0969 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-@@ -50,11 +50,13 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -50,11 +50,23 @@ public final class MenuKeyboardView extends LinearLayout {
      private final LinearLayout header,body;
      private final ScrollView scroll;
      private final java.util.Set<String> menuOptions;
@@ -12,12 +12,22 @@ index 3a05d06..2aebd33 100644
      private MenuAppearanceChoices appearance;
      private MenuGroupChoices groups;
      private MenuResourceChoices resources;
-+    /** 长按进入 PRESETS 页时，正在改的是哪个按钮（clipboard/phrase/symbols/scripts）。 */
-+    private String presetSlot=null;
++    /**
++     * 长按进入 PRESETS 页时，正在改的是哪个按钮 —— 也是偏好键名的后缀。
++     *
++     * 老四按钮（剪贴板/短语/符号/脚本）沿用原来的 slot 名，
++     * 这样已经存进偏好的绑定不会因为这次扩展而失效；
++     * 其它键用 targetId() 生成的稳定标识。
++     */
++    private String presetTarget=null;
++    /** 本次长按要筛选的功能类别（见 presetCategory 方法）；空串表示不过滤。 */
++    private String presetFilter="";
++    /** 长按设置页标题里显示的这个键的名字。 */
++    private String presetTitle="";
      private String appearanceKey="",themeName="",styleName="";
      private boolean disposed;
      private String fingerprint="";
-@@ -66,7 +68,7 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -66,7 +78,7 @@ public final class MenuKeyboardView extends LinearLayout {
          MenuPanelUi.allowShadows(this);
          setContentDescription("输入法菜单");
          style=new Style(MenuStyle.resolve(ThemeManager.getStyle().getTable()));
@@ -26,33 +36,35 @@ index 3a05d06..2aebd33 100644
          panelUi=new MenuPanelUi(context,style.getTable(),new MenuPanelUi.Media(){
              public void icon(TextView target,String name,int color,int pixels){LuaTable table=new LuaTable();table.set("text_color",color);table.set("text_size",pixels/getResources().getDisplayMetrics().density);CharSequence span=new KeyStyle(table).getSpan(name);if(span instanceof Spanned)target.setText(span);}
              public void background(View target,String name){File file=Config.findStyleMedia(name,"images");if(file!=null)target.setBackground(new com.androlua.LuaBitmapDrawable(file.getAbsolutePath()));}
-@@ -105,7 +107,7 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -105,7 +117,7 @@ public final class MenuKeyboardView extends LinearLayout {
          view.setMinHeight(dp(40));clickable(view,style.getStyle(name),run);return view;
      }
      private void heading(){
 -        String title=page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":"菜单";
-+        String title=page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":page==Page.PRESETS?"长按设置 · "+buttonSlotName(presetSlot):"菜单";
++        String title=page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":page==Page.PRESETS?"长按 · "+presetTitle:"菜单";
          header.removeAllViews();header.addView(panelUi.header(title,page!=Page.MENU,this::back,()->edit(true)),new LayoutParams(-1,-1));
      }
      private void showPage(Page target){page=target;fingerprint="";refresh();scroll.scrollTo(0,0);}
-@@ -113,7 +115,7 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -113,7 +125,7 @@ public final class MenuKeyboardView extends LinearLayout {
      private void showGroups(){groups=new MenuGroupChoices();showPage(Page.GROUPS);}
      private void showAppearance(boolean themes){appearance=new MenuAppearanceChoices(themes);showPage(themes?Page.THEMES:Page.STYLES);}
      private void showResources(boolean tools){resources=new MenuResourceChoices(tools);showPage(tools?Page.TOOLS:Page.SCRIPTS);}
 -    public void back(){if(page!=Page.MENU){appearance=null;groups=null;resources=null;showPage(Page.MENU);}else close.run();}
-+    public void back(){if(page!=Page.MENU){appearance=null;groups=null;resources=null;presetSlot=null;showPage(Page.MENU);}else close.run();}
++    public void back(){if(page!=Page.MENU){appearance=null;groups=null;resources=null;presetTarget=null;presetFilter="";presetTitle="";showPage(Page.MENU);}else close.run();}
      private boolean toggleEvent(Event event){
          return event.getCode()==KeyEvent.KEYCODE_SWITCH_CHARSET
                  &&TextUtils.isEmpty(event.getCommit())&&TextUtils.isEmpty(event.getText());
-@@ -154,11 +156,19 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -154,11 +166,21 @@ public final class MenuKeyboardView extends LinearLayout {
              appearanceKey=selectedAppearance;themeName=MenuAppearanceChoices.currentName(true);styleName=MenuAppearanceChoices.currentName(false);
          }
          stamp.append('|').append(Config.getGroup()).append('|').append(selectedAppearance);
 +        // 长按设置页的「当前」标记取自偏好里的绑定值，绑定值变化不体现在上面任何一项里，
 +        // 不并进指纹的话，改完点回来会看到旧的勾选（refresh 被指纹提前 return 掉）。
++        // filter 也要并进来：同一个键换了类别，列表内容完全不同，不能复用上一份渲染。
 +        if(page==Page.PRESETS){
-+            stamp.append("|slot=").append(presetSlot==null?"":presetSlot);
-+            stamp.append("|bind=").append(presetSlot==null?"":String.valueOf(Function.loadString(getContext(),buttonPref(presetSlot),"")));
++            stamp.append("|target=").append(presetTarget==null?"":presetTarget);
++            stamp.append("|filter=").append(presetFilter==null?"":presetFilter);
++            stamp.append("|bind=").append(presetTarget==null?"":String.valueOf(Function.loadString(getContext(),buttonPref(presetTarget),"")));
 +        }
          if(snapshot!=null){stamp.append(snapshot.schemaId).append(snapshot.options);for(SchemaItem item:snapshot.schemes)stamp.append(item.getId()).append(item.getName());for(MenuSnapshot.Option opt:snapshot.switches)stamp.append(opt.index).append(opt.label).append(opt.nextLabel);}
          if(stamp.toString().equals(fingerprint))return;fingerprint=stamp.toString();
@@ -64,7 +76,7 @@ index 3a05d06..2aebd33 100644
          if(page==Page.SCRIPTS||page==Page.TOOLS){
              final MenuResourceChoices choices=resources;
              if(choices.items.isEmpty()){row(text(choices.tools?"暂无工具，请在工具文件夹中添加工具":"暂无脚本，请在脚本文件夹中添加脚本",face("schema")),dp(48));return;}
-@@ -240,18 +250,453 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -240,18 +262,559 @@ public final class MenuKeyboardView extends LinearLayout {
          int spacing=dimension(style,"spacing",8,0,32),height=dimension(style,"item_height",64,44,160);
          LinearLayout line=null;int count=0;
          for(int i=1;i<=keys.length();i++){
@@ -82,26 +94,43 @@ index 3a05d06..2aebd33 100644
              if(named.type()==LuaValue.TSTRING)key=ThemeManager.getStyle().getKeyStyle(named.tojstring(),key);
 -            View tile=panelUi.tile(display.label,display.icon,display.fallback,key.getTable(),display.current,display.next,()->activate(event));
 +            final String slot=buttonSlot(event,entry);
-+            final LuaValue picked=buttonPick(slot);
++            // 每个键都要有稳定的身份：老四按钮用原 slot 名（存进偏好的绑定不能失效），
++            // 其它键用 targetId() 拼的稳定标识（见该方法注释）。
++            final String target=slot!=null?slot:targetId(event,entry,i);
++            final LuaValue picked=buttonPick(target);
 +            // 改过点击行为后，按钮文字直接显示改后的 label，而不是「原标签 → 新标签」。
 +            // 「→」那种写法在窄格子里挤成两截，长的 script 名还会把原标签截掉，
 +            // 反而看不出当前到底是哪个。
 +            String shown=picked.isnil()?display.label:presetLabel(picked);
 +            if(shown.isEmpty())shown=display.label;
 +            View tile=panelUi.tile(shown,display.icon,display.fallback,key.getTable(),display.current,display.next,()->{
-+                LuaValue chosen=buttonPick(slot);
++                LuaValue chosen=buttonPick(target);
 +                if(chosen.isnil())activate(event);else runPreset(chosen);
 +            });
-+            if(slot!=null)tile.setOnLongClickListener(v->{if(!disposed)showPresets(slot);return true;});
++            // 所有键都挂长按，不再限于原来那四个按钮。长按列表按这个键自己的类别过滤，
++            // 只列同类的 preset_keys 项（见 presetCategory）。
++            // category 和 caption 必须在进 lambda 之前算好：lambda 里只能引用
++            // effectively-final 的变量，而 event/entry 已经是 final、fallback 被重新赋过值，
++            // display 是循环内每轮新建的局部变量（不满足 effectively-final 的引用条件）。
++            final String category=presetCategory(event,entry);
++            final String caption=display.label==null||display.label.isEmpty()?fallback:display.label;
++            tile.setOnLongClickListener(v->{
++                if(disposed)return true;
++                showPresets(target,category,caption);
++                return true;
++            });
              LayoutParams lp=new LayoutParams(0,-1,1);lp.setMargins(spacing/2,0,spacing/2,0);line.addView(tile,lp);
          }
          if(line!=null){int remainder=count%columns;for(int n=remainder;n>0&&n<columns;n++)line.addView(new View(getContext()),new LayoutParams(0,-1,1));}
      }
 +    /**
-+     * 菜单里可以用长按改点击行为的四个按钮（与主题默认标签一致）。
-+     * 只有这四类会挂长按监听，避免误改其它键。
++     * 老四按钮的 slot 名（clipboard/phrase/symbols/scripts）。
 +     *
-+     * 判据分两步，第二步是这次修「长按弹不出来」的关键：
++     * 现在长按已经对**所有**键开放，这个方法只用来做一件事：
++     * 认出那四个老按钮，让它们继续用原来的偏好键名，已经存进去的绑定不会失效。
++     * 其它键一律走 targetId()。
++     *
++     * 判据分两步，第二步是修「长按弹不出来」的关键：
 +     *
 +     * ① 先看 Event 自己解析出来的 select/option/code。
 +     * ② 解析不出来时，**回到主题里那条原始配置**再解析一次。
@@ -111,8 +140,7 @@ index 3a05d06..2aebd33 100644
 +     * Event(String) 去 Key.presetKeys 里查表才能拿到 select，
 +     * 而 19 号把 presetKeys 改成惰性填充之后，只要 setTheme() 没跑完
 +     * （或主题脚本先 bindClass(Key) 触发 clinit），它就是一张空表——
-+     * select 解析成空串，slot 为 null，长按监听**根本不会被挂上**。
-+     * 于是用户按下去毫无反应，连 Toast 都没有，正是当前的现象。
++     * select 解析成空串，slot 为 null。
 +     *
 +     * ② 用 MenuKeyState.action() 从原始 entry 里取出真实的表，
 +     * 它是上游给菜单统一做「字符串引用 → 实际表」解析的地方，比按 label 反查可靠。
@@ -133,13 +161,78 @@ index 3a05d06..2aebd33 100644
 +        if(code==KeyEvent.KEYCODE_SETTINGS&&"scripts".equals(option))return "scripts";
 +        return null;
 +    }
-+    private String buttonPref(String slot){return "menu_button_script_"+slot;}
-+    private String buttonSlotName(String slot){
-+        if("clipboard".equals(slot))return "剪贴板";
-+        if("phrase".equals(slot))return "常用语";
-+        if("symbols".equals(slot))return "符号";
-+        if("scripts".equals(slot))return "脚本";
-+        return slot;
++    /**
++     * 非老四按钮的稳定身份。
++     *
++     * 为什么不能直接用下标当身份：菜单 keys 是可以被主题改顺序、增删的，
++     * 下标一变，之前存的绑定就跑到别的键身上去了，看起来像「自己乱改」。
++     * 也不能用 label：label 是可以本地化/被主题覆盖的文本，同样不稳。
++     *
++     * 所以按优先级取「这条配置自己写出来的内容」做指纹：
++     *   ① send + select + option + command（最能区分的一条）
++     *   ② 退到 label
++     *   ③ 再退到下标（只在什么都没写的时候发生）
++     * 内容一样的两条配置本来就是同一个行为，绑在一起也不会错。
++     */
++    private String targetId(Event event,LuaValue entry,int index){
++        LuaValue action=MenuKeyState.action(entry,presetTable());
++        String send="",select="",option="",command="",text="";
++        if(action.istable()){
++            send=action.get("send").optjstring("");
++            select=action.get("select").optjstring("");
++            option=action.get("option").optjstring("");
++            command=action.get("command").optjstring("");
++            text=action.get("text").optjstring("");
++        }
++        String body=send+"|"+select+"|"+option+"|"+command+"|"+text;
++        if(body.replace("|","").trim().isEmpty())body=event.getLabel();
++        if(body==null||body.trim().isEmpty())body="#"+index;
++        return "k"+Integer.toHexString(body.hashCode());
++    }
++    private String buttonPref(String target){return "menu_button_script_"+target;}
++    /**
++     * 这个键属于哪一类功能 —— 长按列表按它筛选，只列同类项。
++     *
++     * 分类规则（按优先级，先命中先返回）：
++     *   ① command 以 .lua 结尾 → "cmd:lua"：所有脚本归一组。
++     *      （脚本名千差万别，date.lua 和 nongli.lua 之间没什么可替换的共性，
++     *       但用户想换「另一个脚本」时，脚本池才是最相关的候选。）
++     *   ② command 有值但不是 .lua → "cmd:"+command：
++     *      date 归 date、run 归 run、filter 归 filter。
++     *      这几个的内部参数（option）差异很大，混在一起选毫无意义。
++     *   ③ 没有 command，就用 send 分组 → "send:"+send：
++     *      Mode_switch 一组、Eisu_toggle 一组、SETTINGS 一组，各自对应。
++     *   ④ 都没有，退到 text / commit 各自一组。
++     *   ⑤ 全都空 → 返回空串，调用方不作过滤（这种键本来也没什么可换的）。
++     *
++     * 为什么按 command/send 而不是按 label：label 只是显示文字，
++     * 「农历」在不同主题里可能叫「农历日期」，但它们的 command 都是 nongli.lua。
++     */
++    private String presetCategory(LuaValue action){
++        if(!action.istable())return "";
++        String command=action.get("command").optjstring("").trim();
++        if(!command.isEmpty())return command.endsWith(".lua")?"cmd:lua":"cmd:"+command;
++        String send=action.get("send").optjstring("").trim();
++        if(!send.isEmpty())return "send:"+send;
++        if(!action.get("text").optjstring("").trim().isEmpty())return "text";
++        if(!action.get("commit").optjstring("").trim().isEmpty())return "commit";
++        return "";
++    }
++    /**
++     * 同上，但从菜单里的原始 entry 取（可能是指向 preset_keys 的字符串引用）。
++     *
++     * action 解析不出表时直接返回空串（= 不过滤），**不要退回按 code 分组**：
++     * presetCategory(LuaValue) 给出的类别是 "send:Mode_switch" 这种字符串，
++     * 而 Event 只暴露解析后的 code（int），拼出来是 "send:47"，
++     * 两者永远匹配不上，过滤必然筛空。返回空串让调用方把全部列出来，
++     * 也比「按一个匹配不上的类别去筛」诚实。
++     */
++    private String presetCategory(Event event,LuaValue entry){
++        LuaValue action=MenuKeyState.action(entry,presetTable());
++        if(action.istable())return presetCategory(action);
++        String command=event.getCommand()==null?"":event.getCommand().trim();
++        if(!command.isEmpty())return command.endsWith(".lua")?"cmd:lua":"cmd:"+command;
++        return "";
 +    }
 +    /**
 +     * 读回该按钮绑定的 preset_keys 项；没绑定返回 LuaValue.NIL。
@@ -147,11 +240,11 @@ index 3a05d06..2aebd33 100644
 +     * 偏好里存的是 preset_keys 的【键名】（如 LunarDate），不是文件名。
 +     * 这样重置原型即恢复默认，且和主题里 override 的写法完全一致。
 +     */
-+    private LuaValue buttonPick(String slot){
-+        if(slot==null)return LuaValue.NIL;
++    private LuaValue buttonPick(String target){
++        if(target==null)return LuaValue.NIL;
 +        LuaValue presets=presetTable();
 +        if(presets==null||!presets.istable())return LuaValue.NIL;
-+        String key=Function.loadString(getContext(),buttonPref(slot),"");
++        String key=Function.loadString(getContext(),buttonPref(target),"");
 +        if(key==null||key.trim().isEmpty())return LuaValue.NIL;
 +        LuaValue value=presets.get(key.trim());
 +        return value.istable()?value:LuaValue.NIL;
@@ -293,9 +386,13 @@ index 3a05d06..2aebd33 100644
 +     * 面板本身已经挂在窗口里了，页面切换只是 View 的增删，不碰 WindowManager，
 +     * 自然不存在 token 问题。这也是用户提的「改成和点击出来的列表一样」。
 +     */
-+    private void showPresets(String slot){
-+        if(slot==null)return;
-+        presetSlot=slot;
++    private void showPresets(String target,String filter,String title){
++        if(target==null||target.isEmpty())return;
++        // target 就是偏好键名后缀：老四按钮是 clipboard/phrase/symbols/scripts，
++        // 其余是 targetId() 的稳定标识。
++        presetTarget=target;
++        presetFilter=filter==null?"":filter;
++        presetTitle=title==null||title.isEmpty()?target:title;
 +        showPage(Page.PRESETS);
 +    }
 +    /**
@@ -333,11 +430,32 @@ index 3a05d06..2aebd33 100644
 +            row(text(why,face("schema")),dp(48));
 +            return;
 +        }
++        // 按这个键的类别筛选：只列同类的项。
++        // 例如 date 类只列 command=date 的那些、Mode_switch 只列 send=Mode_switch 的，
++        // 而不是把整个 preset_keys 全铺出来。filter 为空时不筛（那类键本身没什么可换的）。
++        final String filter=presetFilter==null?"":presetFilter;
++        if(!filter.isEmpty()){
++            final java.util.List<String> keptKeys=new java.util.ArrayList<>();
++            final java.util.List<LuaValue> keptActions=new java.util.ArrayList<>();
++            for(int i=0;i<keys.size();i++){
++                if(filter.equals(presetCategory(actions.get(i)))){
++                    keptKeys.add(keys.get(i));keptActions.add(actions.get(i));
++                }
++            }
++            // 筛出来只剩 1 项（通常就是它自己）或者筛空了，就撤掉过滤列全部。
++            // preset_keys 里大量项是「自成一类」的：BackSpace / Left / Right 这些
++            // send 各自只有一个对应项，严格按类筛等于长按后只看到自己一项，
++            // 那比不筛还难用。宁可多列，也不能让长按看上去「没东西可选」。
++            if(keptKeys.size()>1){
++                keys.clear();keys.addAll(keptKeys);
++                actions.clear();actions.addAll(keptActions);
++            }
++        }
 +        // 按显示名排序，找起来更快
 +        Integer[] order=new Integer[keys.size()];
 +        for(int i=0;i<order.length;i++)order[i]=i;
 +        java.util.Arrays.sort(order,(a,b)->presetLabel(actions.get(a)).compareTo(presetLabel(actions.get(b))));
-+        String current=Function.loadString(getContext(),buttonPref(presetSlot),"");
++        String current=Function.loadString(getContext(),buttonPref(presetTarget),"");
 +        current=current==null?"":current.trim();
 +        // 「恢复默认」单独一行，占满整行：它是个操作而不是预设项，
 +        // 塞进两列网格里会和其它项混在一起，不好找。
@@ -347,7 +465,7 @@ index 3a05d06..2aebd33 100644
 +            line.setOrientation(LinearLayout.HORIZONTAL);
 +            View cell=presetEntry("恢复默认点击",LuaValue.NIL,false,()->{
 +                if(disposed||page!=Page.PRESETS)return;
-+                Function.saveString(getContext(),buttonPref(presetSlot),"");
++                Function.saveString(getContext(),buttonPref(presetTarget),"");
 +                Toast.makeText(getContext(),"已恢复默认按钮",Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
 +            });
@@ -372,8 +490,8 @@ index 3a05d06..2aebd33 100644
 +                body.addView(line,lp);
 +            }
 +            presetCell(line,presetEntry(presetKey,action,active,()->{
-+                if(disposed||page!=Page.PRESETS||presetSlot==null)return;
-+                Function.saveString(getContext(),buttonPref(presetSlot),presetKey);
++                if(disposed||page!=Page.PRESETS||presetTarget==null)return;
++                Function.saveString(getContext(),buttonPref(presetTarget),presetKey);
 +                Toast.makeText(getContext(),"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
 +            }),cellBase);
