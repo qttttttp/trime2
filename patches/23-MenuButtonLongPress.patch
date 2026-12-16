@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..42c0969 100644
+index 3a05d06..64e13f2 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -50,11 +50,23 @@ public final class MenuKeyboardView extends LinearLayout {
@@ -76,7 +76,7 @@ index 3a05d06..42c0969 100644
          if(page==Page.SCRIPTS||page==Page.TOOLS){
              final MenuResourceChoices choices=resources;
              if(choices.items.isEmpty()){row(text(choices.tools?"暂无工具，请在工具文件夹中添加工具":"暂无脚本，请在脚本文件夹中添加脚本",face("schema")),dp(48));return;}
-@@ -240,18 +262,559 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -240,18 +262,605 @@ public final class MenuKeyboardView extends LinearLayout {
          int spacing=dimension(style,"spacing",8,0,32),height=dimension(style,"item_height",64,44,160);
          LinearLayout line=null;int count=0;
          for(int i=1;i<=keys.length();i++){
@@ -278,22 +278,61 @@ index 3a05d06..42c0969 100644
 +        close.run();service.onEvent(new Event(copy));
 +    }
 +    /**
-+     * 这一项能不能当按钮的点击行为用：**只收 command 是 lua 脚本的项**。
++     * 找出「全池里只有它自己一项」的类别。
 +     *
-+     * command 里混着两类完全不同的东西：
-+     *   - 内建指令：date / run / filter / deploy / sync / gpt / web_search …
-+     *   - Lua 脚本：nongli.lua 这类，由脚本目录里的文件执行
++     * 用途：send 类里有大量项各自占一个 send 码（BRIGHTNESS_DOWN / CALENDAR / POWER /
++     * BackSpace / Left / Right / Escape …），每一条都是自成一类。
++     * 如果严格按类别筛，长按它们只会看到自己一项，等于「没有可替换的东西」。
++     * 把这些单例并成一组（见 normalizeCategory）才有得挑。
++     */
++    private java.util.Set<String> singletonCategories(java.util.List<LuaValue> actions){
++        java.util.Map<String,Integer> counts=new java.util.HashMap<>();
++        for(LuaValue action:actions){
++            String category=presetCategory(action);
++            if(category.isEmpty())continue;
++            counts.put(category,counts.containsKey(category)?counts.get(category)+1:1);
++        }
++        java.util.Set<String> out=new java.util.HashSet<>();
++        for(java.util.Map.Entry<String,Integer> entry:counts.entrySet()){
++            if(entry.getValue()==1)out.add(entry.getKey());
++        }
++        return out;
++    }
++    /**
++     * 把「自成一类的 send 项」统一改名为 send 组。
 +     *
-+     * 这个列表的语义是「按钮的点击行为」，要的是后者。内建指令大多是带
-+     * option 参数的工具（Filter_h 的 option="h"、Date 的 option="yyyy-MM-dd"），
-+     * 拿来当剪贴板按钮的点击行为没有意义，铺满列表反而挑不到想要的脚本。
++     * 只动 send 类，不动 cmd 类：cmd 的每一类（date / run / filter / gpt …）
++     * 内部 option 差异很大，`Date` 的 `yyyy-MM-dd` 和 `Time` 的 `HH=mm=ss`
++     * 混在一起本来就已经够乱了，再和 `Deploy`/`Sync` 这种无参命令并一起毫无意义。
++     * 而 send 类里那些单例（亮度、日历、电源、左右箭头…）本质都是「发一个键码」，
++     * 归成一组互相替换是合理的。
++     */
++    private String normalizeCategory(String category,java.util.Set<String> singletons){
++        if(category==null||category.isEmpty())return "";
++        if(!category.startsWith("send:"))return category;
++        return singletons.contains(category)?"send:其它":category;
++    }
++    /**
++     * 这一项能不能当按钮的点击行为用。
 +     *
-+     * 只认 .lua 后缀，与主题里 command="nongli.lua" 的写法一致。
++     * 原来只收 `command` 以 .lua 结尾的项，那是「长按只服务四个按钮」时代的写法：
++     * 那时唯一的诉求是「换一个脚本来跑」，内建指令确实没意义。
++     *
++     * 现在长按开给了菜单里**所有键**，并且按类别筛选，这条限制就成了硬伤 ——
++     * 收集阶段就把内建指令全扔了，后面按 `cmd:date` / `send:Mode_switch` 去筛时
++     * 候选池里只剩 lua，于是**每个键的长按列表都只有 lua 脚本**。
++     *
++     * 所以现在反过来：只要这一项「能做点什么」就收，一条都不预先扔，
++     * 交给 presetCategory() 分类、由调用方按类筛。
++     * 真正无法执行的（什么字段都没有的空壳）才排除。
 +     */
 +    private boolean presetRunnable(LuaValue action){
 +        if(!action.istable())return false;
-+        String command=action.get("command").optjstring("").trim();
-+        return command.endsWith(".lua");
++        return !action.get("command").optjstring("").trim().isEmpty()
++                ||!action.get("send").optjstring("").trim().isEmpty()
++                ||!action.get("text").optjstring("").trim().isEmpty()
++                ||!action.get("commit").optjstring("").trim().isEmpty()
++                ||action.get("toggle").optjstring("").trim().length()>0;
 +    }
 +    /**
 +     * 收集 preset_keys 里所有可执行的项，供长按挑选。
@@ -411,42 +450,49 @@ index 3a05d06..42c0969 100644
 +            return;
 +        }
 +        if(keys.isEmpty()){
-+            // 三种空法分开提示，否则永远不知道卡在哪一步。
++            // 分开提示，否则永远不知道卡在哪一步。
 +            LuaValue table=presetTable();
 +            String why;
 +            if(!hasEntries(table))why="preset_keys 为空（主题可能尚未加载完成，请重新打开菜单）";
 +            else{
-+                int total=0,scripts=0;
++                // 现在收集条件已经放宽到「有任何可执行字段就收」，
++                // 还能收不到东西，基本只剩「全是空壳」这一种可能。
++                int total=0,mute=0;
 +                for(LuaValue name:table.checktable().keys()){
 +                    LuaValue action=table.rawget(name);
 +                    if(!action.istable())continue;
 +                    total++;
-+                    if(action.get("command").optjstring("").trim().endsWith(".lua"))scripts++;
++                    if(!presetRunnable(action))mute++;
 +                }
-+                why=scripts>0
-+                    ? "收集脚本异常：preset_keys 有 "+total+" 项、其中 "+scripts+" 个 .lua，但一个都没收进来"
-+                    : "preset_keys 有 "+total+" 项，但没有可执行的项";
++                why=mute==total
++                    ? "preset_keys 有 "+total+" 项，但都不可执行（缺 command/send/text/commit/toggle）"
++                    : "preset_keys 有 "+total+" 项，收集环节没有收进来（详见日志）";
 +            }
 +            row(text(why,face("schema")),dp(48));
 +            return;
 +        }
 +        // 按这个键的类别筛选：只列同类的项。
-+        // 例如 date 类只列 command=date 的那些、Mode_switch 只列 send=Mode_switch 的，
-+        // 而不是把整个 preset_keys 全铺出来。filter 为空时不筛（那类键本身没什么可换的）。
++        // 例如 date 类只列 command=date 的那些、Mode_switch 只列 send=Mode_switch 的。
++        //
++        // 关键一步：先算出每个类别在全池里有多少项，再把「send 类里只有它自己一项」的
++        // 全部并成一个 send:其它 组（见 normalizeCategory）。
++        // 不这么做的话，BackSpace / Left / CALENDAR / POWER 这些各占一个 send 码的项
++        // 会各自成为一个只有 1 项的类别 —— 长按它们只看到自己，等于没有可替换项。
++        // 并成一组后才真的能互相替换（这正是「按类别筛」的意义）。
++        final java.util.Set<String> singletons=singletonCategories(actions);
 +        final String filter=presetFilter==null?"":presetFilter;
 +        if(!filter.isEmpty()){
++            final String wanted=normalizeCategory(filter,singletons);
 +            final java.util.List<String> keptKeys=new java.util.ArrayList<>();
 +            final java.util.List<LuaValue> keptActions=new java.util.ArrayList<>();
 +            for(int i=0;i<keys.size();i++){
-+                if(filter.equals(presetCategory(actions.get(i)))){
++                if(wanted.equals(normalizeCategory(presetCategory(actions.get(i)),singletons))){
 +                    keptKeys.add(keys.get(i));keptActions.add(actions.get(i));
 +                }
 +            }
-+            // 筛出来只剩 1 项（通常就是它自己）或者筛空了，就撤掉过滤列全部。
-+            // preset_keys 里大量项是「自成一类」的：BackSpace / Left / Right 这些
-+            // send 各自只有一个对应项，严格按类筛等于长按后只看到自己一项，
-+            // 那比不筛还难用。宁可多列，也不能让长按看上去「没东西可选」。
-+            if(keptKeys.size()>1){
++            // 真的一项都没筛到时才退回全部 —— 这通常意味着主题给这个键配了
++            // preset_keys 里不存在的自定义 command，此时列全部才可能挑到替代项。
++            if(!keptKeys.isEmpty()){
 +                keys.clear();keys.addAll(keptKeys);
 +                actions.clear();actions.addAll(keptActions);
 +            }
