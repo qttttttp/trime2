@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..7f3acd7 100644
+index 3a05d06..92d6606 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -50,11 +50,13 @@ public final class MenuKeyboardView extends LinearLayout {
@@ -64,7 +64,7 @@ index 3a05d06..7f3acd7 100644
          if(page==Page.SCRIPTS||page==Page.TOOLS){
              final MenuResourceChoices choices=resources;
              if(choices.items.isEmpty()){row(text(choices.tools?"暂无工具，请在工具文件夹中添加工具":"暂无脚本，请在脚本文件夹中添加脚本",face("schema")),dp(48));return;}
-@@ -240,18 +250,299 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -240,18 +250,416 @@ public final class MenuKeyboardView extends LinearLayout {
          int spacing=dimension(style,"spacing",8,0,32),height=dimension(style,"item_height",64,44,160);
          LinearLayout line=null;int count=0;
          for(int i=1;i<=keys.length();i++){
@@ -339,31 +339,148 @@ index 3a05d06..7f3acd7 100644
 +        java.util.Arrays.sort(order,(a,b)->presetLabel(actions.get(a)).compareTo(presetLabel(actions.get(b))));
 +        String current=Function.loadString(getContext(),buttonPref(presetSlot),"");
 +        current=current==null?"":current.trim();
-+        int height=dimension(style.getStyle("schema"),"height",48,40,100);
-+        // 「恢复默认」放最上面：现在绑定着某个项时才有意义，放显眼处好点。
++        // 「恢复默认」单独一行，占满整行：它是个操作而不是预设项，
++        // 塞进两列网格里会和其它项混在一起，不好找。
 +        if(!current.isEmpty()){
-+            row(panelUi.resource("恢复默认点击","操作",null,()->{
++            LinearLayout line=new LinearLayout(getContext());
++            line.setOrientation(LinearLayout.HORIZONTAL);
++            View cell=presetEntry("恢复默认点击",LuaValue.NIL,false,()->{
 +                if(disposed||page!=Page.PRESETS)return;
 +                Function.saveString(getContext(),buttonPref(presetSlot),"");
 +                Toast.makeText(getContext(),"已恢复默认按钮",Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
-+            }),height);
++            });
++            presetCell(line,cell);
++            presetCell(line,new View(getContext()));   // 右侧留空，保持半宽对齐
++            LayoutParams lp=new LayoutParams(-1,-2);
++            lp.bottomMargin=dimension(style,"spacing",8,0,32);
++            body.addView(line,lp);
 +        }
++        // 两列网格：n 为偶数开新行，奇数补一个空占位对齐。
++        LinearLayout line=null;
 +        for(int n=0;n<order.length;n++){
 +            final String presetKey=keys.get(order[n]);
 +            final LuaValue action=actions.get(order[n]);
 +            final boolean active=presetKey.equals(current);
-+            // 当前绑定项前面打勾：和「工具/脚本」列表同一种条目样式（panelUi.resource），
-+            // 但多给一个可视标记，否则改完看不出现在绑的是哪个。
-+            String label=presetLabel(action);
-+            if(label==null||label.isEmpty())label=presetKey;
-+            row(panelUi.resource(active?label+"  ✓":label,"预设",null,()->{
++            if(n%2==0){
++                line=new LinearLayout(getContext());
++                line.setOrientation(LinearLayout.HORIZONTAL);
++                LayoutParams lp=new LayoutParams(-1,-2);
++                lp.bottomMargin=dimension(style,"spacing",8,0,32);
++                body.addView(line,lp);
++            }
++            presetCell(line,presetEntry(presetKey,action,active,()->{
 +                if(disposed||page!=Page.PRESETS||presetSlot==null)return;
 +                Function.saveString(getContext(),buttonPref(presetSlot),presetKey);
 +                Toast.makeText(getContext(),"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
-+            }),height);
++            }));
++            if(n%2==1)line=null;
 +        }
++        if(line!=null)presetCell(line,new View(getContext()));   // 奇数项：最后补空占位
 +    }
++    /**
++     * 长按设置页的条目：两列网格。
++     *
++     * 布局：左边 label，右边两行小字分别是 command 和 option 的**内容**。
++     * 按用户要求不写「command:」「option:」这类前缀 —— 两行的位置本身
++     * 就说明了谁是谁，加了前缀反而把有用的内容挤窄。
++     *
++     * 两列而不是一列：预设项通常有十几个，一列竖排要滑很久；
++     * 两列（每列半宽）在手机上刚好够放下一条 command。
++     */
++    private void presetCell(LinearLayout line,View cell){
++        int spacing=dimension(style,"spacing",8,0,32);
++        LayoutParams lp=new LayoutParams(0,-2,1);
++        lp.setMargins(spacing/2,0,spacing/2,0);
++        line.addView(cell,lp);
++    }
++    /**
++     * 单个条目：左边 label（半宽，可换行但最多两行），右边两行小字。
++     *
++     * 用 LinearLayout(HORIZONTAL) 自己拼，没有复用 panelUi.resource()：
++     * 那个渲染器是「图标 + 标题 + 右箭头」的单行结构，放不下 command/option 两行小字，
++     * 硬塞会把右侧箭头占的位置浪费掉。
++     */
++    private View presetEntry(final String presetKey,final LuaValue action,final boolean active,final Runnable onPick){
++        KeyStyle base=face("key");
++        Style box=style.getStyle("key");
++        int mainColor=base.getTextColor();
++        // 小字统一取主文字色再降透明度，主题不一定定义次要色
++        int subColor=(mainColor&0x00FFFFFF)|0x99000000;
++        // action 为 NIL 表示这不是预设项（「恢复默认点击」那种纯操作），
++        // 此时 presets 里没有对应内容，直接拿 presetKey 当文字显示。
++        boolean plain=!action.istable();
++
++        LinearLayout row=new LinearLayout(getContext());
++        row.setOrientation(LinearLayout.HORIZONTAL);
++        row.setGravity(Gravity.CENTER_VERTICAL);
++        row.setPadding(dp(8),dp(5),dp(6),dp(5));
++        row.setMinimumWidth(dp(140));
++
++        // 左：label。当前绑定项在名字后打勾。
++        String label=plain?presetKey:presetLabel(action);
++        if(label==null||label.isEmpty())label=presetKey;
++        TextView name=new TextView(getContext());
++        name.setText(active?label+" ✓":label);
++        name.setTextColor(mainColor);
++        name.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(11,Math.min(26,base.getTextSize()*0.68f)));
++        name.setTypeface(base.getFont());
++        name.setMaxLines(2);
++        name.setEllipsize(TextUtils.TruncateAt.END);
++        name.setIncludeFontPadding(false);
++        name.setGravity(Gravity.CENTER_VERTICAL);
++        // 纯操作没有右侧内容，给它整行宽度，别留半截空白。
++        row.addView(name,new LinearLayout.LayoutParams(plain?-2:0,-2,plain?0f:1.0f));
++
++        if(plain){clickable(row,box,onPick);row.setContentDescription(label+"，"+label);return row;}
++
++        // 右：command 一行、option 一行，都不带前缀。
++        LinearLayout detail=new LinearLayout(getContext());
++        detail.setOrientation(LinearLayout.VERTICAL);
++        detail.setGravity(Gravity.CENTER_VERTICAL);
++        String command=presetCommandText(action);
++        String option=presetOptionText(action);
++        // command 为空时用 key 兜底：至少让人看到这是哪个项，
++        // 否则右半边整块空白，两列布局会显得参差不齐。
++        if(command.isEmpty())command=presetKey;
++        detail.addView(presetSub(command,base,subColor,0));
++        if(!option.isEmpty())detail.addView(presetSub(option,base,subColor,1));
++        LayoutParams dlp=new LayoutParams(0,-2,1.15f);
++        dlp.leftMargin=dp(6);
++        row.addView(detail,dlp);
++
++        clickable(row,box,onPick);
++        row.setContentDescription(label+(active?"，当前已选择":"，点击选择此预设"));
++        return row;
++    }
++    /** 条目右侧的小字行。第一行不加边距，后续行才加，避免单行时上下不居中。 */
++    private TextView presetSub(String value,KeyStyle base,int color,int topMargin){
++        TextView line=new TextView(getContext());
++        line.setText(value);
++        line.setTextColor(color);
++        line.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(8,Math.min(15,base.getTextSize()*0.36f)));
++        line.setTypeface(base.getFont());
++        line.setSingleLine(true);
++        line.setEllipsize(TextUtils.TruncateAt.MIDDLE);
++        line.setIncludeFontPadding(false);
++        line.setGravity(Gravity.CENTER_VERTICAL);
++        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
++        if(topMargin>0)lp.topMargin=dp(topMargin);
++        line.setLayoutParams(lp);
++        return line;
++    }
++    /** command 的原始内容（不裁目录、不去 .lua，用户要看到真实内容）。 */
++    private String presetCommandText(LuaValue action){
++        if(!action.istable())return "";
++        String command=action.get("command").optjstring("").trim();
++        if(command.isEmpty())command=action.get("send").optjstring("").trim();
++        return command;
++    }
++    /** option 的原始内容。 */
++    private String presetOptionText(LuaValue action){
++        return action.istable()?action.get("option").optjstring("").trim():"";
++    }
++
      private void row(View view,int height){LayoutParams lp=new LayoutParams(-1,height);lp.bottomMargin=dimension(style,"spacing",8,0,32);body.addView(view,lp);}
  }
