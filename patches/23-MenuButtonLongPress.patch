@@ -1,5 +1,5 @@
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-index 3a05d06..92d6606 100644
+index 3a05d06..2aebd33 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 @@ -50,11 +50,13 @@ public final class MenuKeyboardView extends LinearLayout {
@@ -64,7 +64,7 @@ index 3a05d06..92d6606 100644
          if(page==Page.SCRIPTS||page==Page.TOOLS){
              final MenuResourceChoices choices=resources;
              if(choices.items.isEmpty()){row(text(choices.tools?"暂无工具，请在工具文件夹中添加工具":"暂无脚本，请在脚本文件夹中添加脚本",face("schema")),dp(48));return;}
-@@ -240,18 +250,416 @@ public final class MenuKeyboardView extends LinearLayout {
+@@ -240,18 +250,453 @@ public final class MenuKeyboardView extends LinearLayout {
          int spacing=dimension(style,"spacing",8,0,32),height=dimension(style,"item_height",64,44,160);
          LinearLayout line=null;int count=0;
          for(int i=1;i<=keys.length();i++){
@@ -342,6 +342,7 @@ index 3a05d06..92d6606 100644
 +        // 「恢复默认」单独一行，占满整行：它是个操作而不是预设项，
 +        // 塞进两列网格里会和其它项混在一起，不好找。
 +        if(!current.isEmpty()){
++            KeyStyle cellBase=face("key");
 +            LinearLayout line=new LinearLayout(getContext());
 +            line.setOrientation(LinearLayout.HORIZONTAL);
 +            View cell=presetEntry("恢复默认点击",LuaValue.NIL,false,()->{
@@ -350,13 +351,14 @@ index 3a05d06..92d6606 100644
 +                Toast.makeText(getContext(),"已恢复默认按钮",Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
 +            });
-+            presetCell(line,cell);
-+            presetCell(line,new View(getContext()));   // 右侧留空，保持半宽对齐
++            presetCell(line,cell,cellBase);
++            presetCell(line,new View(getContext()),cellBase);   // 右侧留空，保持半宽对齐
 +            LayoutParams lp=new LayoutParams(-1,-2);
 +            lp.bottomMargin=dimension(style,"spacing",8,0,32);
 +            body.addView(line,lp);
 +        }
 +        // 两列网格：n 为偶数开新行，奇数补一个空占位对齐。
++        final KeyStyle cellBase=face("key");
 +        LinearLayout line=null;
 +        for(int n=0;n<order.length;n++){
 +            final String presetKey=keys.get(order[n]);
@@ -374,10 +376,10 @@ index 3a05d06..92d6606 100644
 +                Function.saveString(getContext(),buttonPref(presetSlot),presetKey);
 +                Toast.makeText(getContext(),"已将点击改为 "+presetKey,Toast.LENGTH_SHORT).show();
 +                fingerprint="";back();
-+            }));
++            }),cellBase);
 +            if(n%2==1)line=null;
 +        }
-+        if(line!=null)presetCell(line,new View(getContext()));   // 奇数项：最后补空占位
++        if(line!=null)presetCell(line,new View(getContext()),cellBase);   // 奇数项：最后补空占位
 +    }
 +    /**
 +     * 长按设置页的条目：两列网格。
@@ -389,11 +391,31 @@ index 3a05d06..92d6606 100644
 +     * 两列而不是一列：预设项通常有十几个，一列竖排要滑很久；
 +     * 两列（每列半宽）在手机上刚好够放下一条 command。
 +     */
-+    private void presetCell(LinearLayout line,View cell){
++    /**
++     * 把 cell 放进当前行，固定占 1/2 宽、固定两行高。
++     *
++     * 高度写死成 twoLineHeight(base)（而不是 wrap_content）：这是「最大和最小都是 2 行」
++     * 的落实处 —— 同一行两个格子高度必然一致，不同行的格子也一致，网格不会参差不齐。
++     */
++    private void presetCell(LinearLayout line,View cell,KeyStyle base){
 +        int spacing=dimension(style,"spacing",8,0,32);
-+        LayoutParams lp=new LayoutParams(0,-2,1);
++        LayoutParams lp=new LayoutParams(0,twoLineHeight(base),1);
 +        lp.setMargins(spacing/2,0,spacing/2,0);
 +        line.addView(cell,lp);
++    }
++    /**
++     * 条目高度的「两行」基准。
++     *
++     * 按**左侧 label** 的字号算两行像素高度。为什么按 label 而不是右侧小字：
++     * label 字号是 0.68 倍、右侧小字是 0.36 倍，label 两行明显比小字两行高，
++     * 取大的那个才能保证「两行」真的装得下，不会被裁掉。
++     * 右侧小字两行比它矮，多出来的空间由 CENTER_VERTICAL 自动居中。
++     */
++    private int twoLineHeight(KeyStyle base){
++        float labelSize=Math.max(11,Math.min(26,base.getTextSize()*0.68f));
++        // 实际行高约 1.35 倍字号（含 ascent/descent 与字体自带行距），两行 2.7 倍。
++        // 再加 10dp 给上下 padding 留位，避免文字贴着格子上边缘。
++        return dp(labelSize*1.35f*2f)+dp(10);
 +    }
 +    /**
 +     * 单个条目：左边 label（半宽，可换行但最多两行），右边两行小字。
@@ -416,9 +438,14 @@ index 3a05d06..92d6606 100644
 +        row.setOrientation(LinearLayout.HORIZONTAL);
 +        row.setGravity(Gravity.CENTER_VERTICAL);
 +        row.setPadding(dp(8),dp(5),dp(6),dp(5));
-+        row.setMinimumWidth(dp(140));
++        // 不设 setMinimumWidth：格子宽度已由 presetCell 的 weight 1 均分（两列各一半），
++        // 再给 140dp 下限的话，窄屏上每个格子会被撑到 140dp 宽，两列塞不下直接破版，
++        // 「label 占 2/5」也就随之失效了。
++        // 行高最大最小都是 2 行：高度由 presetCell 统一的固定值决定（见 twoLineHeight），
++        // 这里不再自己设 LayoutParams —— 否则会被 presetCell 覆盖，白写。
++        row.setMinimumHeight(twoLineHeight(base));
 +
-+        // 左：label。当前绑定项在名字后打勾。
++        // 左：label，固定占 2/5 宽（右侧 3/5）。当前绑定项在名字后打勾。
 +        String label=plain?presetKey:presetLabel(action);
 +        if(label==null||label.isEmpty())label=presetKey;
 +        TextView name=new TextView(getContext());
@@ -426,12 +453,13 @@ index 3a05d06..92d6606 100644
 +        name.setTextColor(mainColor);
 +        name.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(11,Math.min(26,base.getTextSize()*0.68f)));
 +        name.setTypeface(base.getFont());
++        // 行高上下限都是 2 行：label 最多显示 2 行，超出省略。
 +        name.setMaxLines(2);
 +        name.setEllipsize(TextUtils.TruncateAt.END);
 +        name.setIncludeFontPadding(false);
 +        name.setGravity(Gravity.CENTER_VERTICAL);
 +        // 纯操作没有右侧内容，给它整行宽度，别留半截空白。
-+        row.addView(name,new LinearLayout.LayoutParams(plain?-2:0,-2,plain?0f:1.0f));
++        row.addView(name,new LinearLayout.LayoutParams(plain?-2:0,-2,plain?0f:2.0f));
 +
 +        if(plain){clickable(row,box,onPick);row.setContentDescription(label+"，"+label);return row;}
 +
@@ -445,8 +473,10 @@ index 3a05d06..92d6606 100644
 +        // 否则右半边整块空白，两列布局会显得参差不齐。
 +        if(command.isEmpty())command=presetKey;
 +        detail.addView(presetSub(command,base,subColor,0));
-+        if(!option.isEmpty())detail.addView(presetSub(option,base,subColor,1));
-+        LayoutParams dlp=new LayoutParams(0,-2,1.15f);
++        // option 为空也照样占一行（空文字）：行高最大最小都是 2 行，
++        // 不能因为某个项没有 option 就矮一截，否则网格会参差不齐。
++        detail.addView(presetSub(option,base,subColor,1));
++        LayoutParams dlp=new LayoutParams(0,-2,3.0f);
 +        dlp.leftMargin=dp(6);
 +        row.addView(detail,dlp);
 +
@@ -454,19 +484,26 @@ index 3a05d06..92d6606 100644
 +        row.setContentDescription(label+(active?"，当前已选择":"，点击选择此预设"));
 +        return row;
 +    }
-+    /** 条目右侧的小字行。第一行不加边距，后续行才加，避免单行时上下不居中。 */
-+    private TextView presetSub(String value,KeyStyle base,int color,int topMargin){
++    /**
++     * 条目右侧的小字行。
++     *
++     * 行高固定为「一行」高度：两行加起来正好是 twoLineHeight(base) 的绝大部分，
++     * 这样 option 为空（空文字）时那一行仍然占位，整格高度不变。
++     */
++    private TextView presetSub(String value,KeyStyle base,int color,int index){
++        float size=Math.max(8,Math.min(15,base.getTextSize()*0.36f));
 +        TextView line=new TextView(getContext());
-+        line.setText(value);
++        line.setText(value==null?"":value);
 +        line.setTextColor(color);
-+        line.setTextSize(TypedValue.COMPLEX_UNIT_DIP,Math.max(8,Math.min(15,base.getTextSize()*0.36f)));
++        line.setTextSize(TypedValue.COMPLEX_UNIT_DIP,size);
 +        line.setTypeface(base.getFont());
 +        line.setSingleLine(true);
 +        line.setEllipsize(TextUtils.TruncateAt.MIDDLE);
 +        line.setIncludeFontPadding(false);
 +        line.setGravity(Gravity.CENTER_VERTICAL);
-+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
-+        if(topMargin>0)lp.topMargin=dp(topMargin);
++        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(size*1.35f));
++        // 第二行才加一点间距，第一行不加，避免单行时整体下沉。
++        if(index>0)lp.topMargin=dp(1);
 +        line.setLayoutParams(lp);
 +        return line;
 +    }
