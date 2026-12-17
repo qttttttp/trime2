@@ -527,8 +527,12 @@ jobs:
           git submodule sync --recursive
           retry git submodule update --init --recursive
 
-          # 锁定到定版（唯一真机验证可下载模型）编译时使用的子模块版本。
-          # 上游 0.8.5 的 gitlink 更旧,librime_jni.so / opencc 数据 / 词典都会不同。
+          # 锁定到编译时使用的子模块版本。
+          # librime 必须与上游 ffa4e68 的 gitlink 一致：librime 自 1.18.0 起把日志
+          # 从 glog 换成 spdlog，而上游同时删掉了 jni/CMakeLists.txt 里的
+          # add_subdirectory(librime/deps/glog)。若仍锁在旧的 glog 版本(56737cd)，
+          # librime 的 ENABLE_LOGGING 默认 ON 会走 find_package(Glog REQUIRED)，
+          # 而 glog 子目录已无人挂载 → CMake Error: Could not find glog library。
           pin() {
             local path="$1" sha="$2"
             git -C "$path" checkout -q "$sha" 2>/dev/null || {
@@ -539,7 +543,7 @@ jobs:
               || { echo "::error::子模块 $path 无法锁定到 $sha"; exit 1; }
             echo "锁定 $path -> ${sha:0:7}"
           }
-          pin app/src/main/jni/librime           56737cd29a4d393a104a2098ece3697aa2810465
+          pin app/src/main/jni/librime           1c0a468e7fff2b2763400abe1e892ed66d08b00e
           pin app/src/main/jni/OpenCC            025f371dc76b598d77384fbdab90c937471844d8
           pin app/src/main/jni/librime-octagram  57d18b9f58e5284bd891d559f6bdd16cf60341e9
           pin app/src/main/jni/librime-predict   920bd41ebf6f9bf6855d14fbe80212e54e749791
