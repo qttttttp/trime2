@@ -281,7 +281,9 @@ jobs:
             fi
             echo "::warning::$label 的检查项已过期：patches/ 中已无 '$needle'，跳过该条；请同步 workflow"
           }
-          check app/src/main/jni/cmake/Boost.cmake "vmd" "07 boost vmd"
+          # 07 号补丁已撤销（上游自带 vmd）。此处保留反查：若源码里又缺 vmd，
+          # 说明上游回退了该修复，需要把补丁加回来，属于必须暴露的问题。
+          check app/src/main/jni/cmake/Boost.cmake "vmd" "上游 Boost.cmake 含 vmd"
           check build-logic/convention/src/main/kotlin/OpenCCDataPlugin.kt \
                 "Skip missing OpenCC dictionary" "08 opencc 缺字典跳过"
           check app/src/main/java/com/osfans/trime/TrimeService.java \
@@ -289,10 +291,13 @@ jobs:
           check app/proguard-rules.pro "mlkit_vision_digital_ink" "06 proguard keep"
           check app/src/main/java/com/androlua/Http.java "putFile" "04 http 流式上传"
           check app/src/main/jni/CMakeLists.txt "_FILE_OFFSET_BITS=0" "05 file offset 兼容"
-          check app/src/main/java/com/osfans/trime/InputView.java \
-                "sLoadedKeyboard" "14 键盘解析保护"
+          # 14 号改的是 Config.java（统一方案 id + 唯一写入点）与 KeyboardDialog.java，
+          # 早期指向 InputView.java 的 sLoadedKeyboard / KeyboardDialog.java 的
+          # readKeyboardName 两个标志物在上游和补丁里都不存在，属失效检查，已改到实处。
+          check app/src/main/java/com/osfans/trime/Config.java \
+                "public static String currentSchema()" "14 方案 id 统一"
           check app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java \
-                "readKeyboardName" "14 对话框不执行键盘脚本"
+                "Config.currentSchema()" "14 对话框走统一方案 id"
           # 16 号只在有工具包时应用；没有工具包时相关自检整体跳过。
           if [ -f builtin-tools/app/src/main/java/com/osfans/trime/BuiltinTools.java ]; then
             check app/src/main/java/com/osfans/trime/BuiltinTools.java \
@@ -355,13 +360,20 @@ jobs:
           else
             echo "跳过内置工具比对（本次没有工具包）"
           fi
-          for p in patches/07-boost-vmd.patch patches/08-opencc-missing-dict.patch; do
+          # 上游 ffa4e68 起 Boost.cmake 已自带 vmd，07 号补丁撤销，
+          # 这里不再把 07 当必需文件，只校验 08。
+          for p in patches/08-opencc-missing-dict.patch; do
             if [ ! -f "$p" ]; then
               echo "::error::缺少补丁 $p"
               exit 1
             fi
             echo "OK: $p"
           done
+          # 07 号若被误留，反而会因 hunk 失配污染构建，这里显式拦一道。
+          if [ -f patches/07-boost-vmd.patch ]; then
+            echo "::error::patches/07-boost-vmd.patch 应删除：上游 Boost.cmake 已含 vmd，保留会 hunk 失配"
+            exit 1
+          fi
           # 语法级校验：参数名对不上时这里就会暴露，而不是等到 argparse 报 usage
           python3 - <<'PYEOF'
           import subprocess, sys
@@ -764,7 +776,7 @@ jobs:
               04-http-stream*)        echo "HTTP 流式请求|下载改为边收边写盘，大响应不再整块读进内存" ;;
               05-file-offset*)        echo "大文件兼容|修正 32 位环境的文件偏移，读取大文件不再截断" ;;
               06-mlkit-offline*)      echo "离线手写识别|首次启动自动安装手写识别模型，离线可用；同步补上混淆保留规则" ;;
-              07-boost-vmd*)          echo "Boost 兼容|补齐 boost vmd 依赖，NDK 构建不再缺头文件" ;;
+              07-boost-vmd*)          echo "Boost 兼容|已撤销：上游自 ffa4e68 起 Boost.cmake 自带 vmd，无需补丁" ;;
               08-opencc*)             echo "OpenCC 容错|字典缺失时跳过转换，而不是整个构建失败" ;;
               09-runtime-property*)   echo "运行时属性通道|补齐 JNI 的运行时属性读写，配置能正确下发" ;;
               10-ThemeDataBridge*)    echo "主题工作室桥接|新增主题数据桥接类，供主题工作室读写配置" ;;
