@@ -1,73 +1,40 @@
-diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
 --- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
 +++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
-@@ -141,6 +141,51 @@
-     public static void setTheme(String name) {
-         Config.setTheme(name);
-         loadTheme(name);
-+    }
-+
-+    /**
-+     * 「主题/样式已更新，如果显示异常请清理补丁」这句提示的触发条件是：
-+     * sidecar 补丁头部记录的 base 文件 SHA-256 与当前 base 不一致。
-+     *
-+     * 对内置默认主题（assets/themes/default/...）来说，base 随 APK 一起被上游更新，
-+     * 几乎每次升级都会对不上，于是每次启动都弹一次，属于噪声而非真异常。
-+     *
-+     * 因此这里只在「非内置默认主题 + 非 managed sidecar」时保留提示：
-+     * managed sidecar 是编辑器自动生成的，本该跟着 base 重生成，不提示才是对的。
-+     *
-+     * 路径形态：
-+     *   主题 themes/<名>/main.lua
-+     *   样式 themes/<主题名>/styles/<样式名>/main.lua
-+     * 两者的第一层目录都是主题名，所以统一按「themes/ 之后的第一段」判断。
-+     */
-+    private static boolean shouldWarnThemeUpdated(File base) {
-+        try {
-+            if (base == null || !base.isFile()) return false;
-+            String patch = LuaPatchManager.read(base);
-+            // managed sidecar（编辑器自动生成）随 base 重生成是正常行为，不提示
-+            if (LuaPatchManager.isManaged(patch)) return false;
-+            // 内置默认主题：base 随 APK 更新，指纹变化属预期，不提示
-+            return !isBuiltinDefault(base);
-+        } catch (Throwable ignored) {
-+            return false;
-+        }
-+    }
-+
-+    /** 该 base 文件是否属于内置默认主题（主题本体或其下任意样式）。 */
-+    private static boolean isBuiltinDefault(File base) {
-+        String root = new File(Config.getThemeDir()).getAbsolutePath();
-+        String path = base.getAbsolutePath();
-+        if (!path.startsWith(root)) {
-+            // 没落在数据目录里（走 assets 相对路径），按内置默认处理
-+            return true;
-+        }
-+        String rest = path.substring(root.length());
-+        while (rest.startsWith("/") || rest.startsWith("\\")) rest = rest.substring(1);
-+        int cut = rest.indexOf('/');
-+        int cut2 = rest.indexOf('\\');
-+        if (cut < 0 || (cut2 >= 0 && cut2 < cut)) cut = cut2;
-+        String themeName = cut < 0 ? rest : rest.substring(0, cut);
-+        return "default".equals(themeName);
+@@ -299,10 +299,36 @@
+ 
+     private static void notifyPatchUpdated(File base,String kind,String token){
+         if(TrimeService.getInstance()==null)return;
++        // 内置默认主题的 base 随 APK 一起被上游更新，头部记录的指纹几乎每次升级都会变，
++        // 这类差异属预期，提示出来只是噪声。仅对用户自建的主题与样式保留提示。
++        if(isBuiltinDefault(base))return;
+         com.osfans.trime.editor.LuaPatchNotices.notifyOnce(base,token,
+                 () -> sendMsg(LuaPatchManager.updateMessage(kind)));
      }
  
-     /** Reloading inherited settings must never turn them into explicit overrides. */
-@@ -219,7 +264,7 @@
-         chunk.call();
-         try {
-             LuaPatchManager.applyFile(globals, globals, base,
--                    () -> sendMsg(LuaPatchManager.updateMessage("主题")));
-+                    () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("主题")); });
-         } catch (Exception patchError) {
-             // Discard a partially applied patch and reload only the base theme.
-             sendMsg("主题补丁已忽略：" + patchError);
-@@ -282,7 +327,7 @@
-         if (localFile) {
-             try {
-                 LuaPatchManager.applyFile(mGlobals, color, base,
--                        () -> sendMsg(LuaPatchManager.updateMessage("样式")));
-+                        () -> { if (shouldWarnThemeUpdated(base)) sendMsg(LuaPatchManager.updateMessage("样式")); });
-             } catch (Exception patchError) {
-                 // Style patches execute arbitrary Lua edits. Re-evaluate the
-                 // base into a clean table so a failed patch cannot leak its
++    /**
++     * 该 base 文件是否属于内置默认主题（主题本体或其下任意样式）。
++     *
++     * 路径形态：
++     *   主题 themes/&lt;名&gt;/main.lua
++     *   样式 themes/&lt;主题名&gt;/styles/&lt;样式名&gt;/main.lua
++     * 两者的第一层目录都是主题名，所以统一按「主题目录之后的第一段」判断。
++     * 没落在数据目录里的（走 assets 相对路径）按内置处理。
++     */
++    private static boolean isBuiltinDefault(File base){
++        if(base==null)return false;
++        String root=new File(Config.getThemeDir()).getAbsolutePath();
++        String path=base.getAbsolutePath();
++        if(!path.startsWith(root))return true;
++        String rest=path.substring(root.length());
++        while(rest.startsWith("/")||rest.startsWith("\\"))rest=rest.substring(1);
++        int cut=rest.indexOf('/');
++        int cut2=rest.indexOf('\\');
++        if(cut<0||(cut2>=0&&cut2<cut))cut=cut2;
++        String themeName=cut<0?rest:rest.substring(0,cut);
++        return "default".equals(themeName);
++    }
++
+     public static Style getStyle() {
+         if (mStyle == null)
+             mStyle = new Style(mColor);
