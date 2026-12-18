@@ -528,11 +528,19 @@ jobs:
           retry git submodule update --init --recursive
 
           # 锁定到编译时使用的子模块版本。
-          # librime 必须与上游 ffa4e68 的 gitlink 一致：librime 自 1.18.0 起把日志
-          # 从 glog 换成 spdlog，而上游同时删掉了 jni/CMakeLists.txt 里的
-          # add_subdirectory(librime/deps/glog)。若仍锁在旧的 glog 版本(56737cd)，
-          # librime 的 ENABLE_LOGGING 默认 ON 会走 find_package(Glog REQUIRED)，
-          # 而 glog 子目录已无人挂载 → CMake Error: Could not find glog library。
+          #
+          # librime 不写死 sha，改为跟随上游 .gitmodules 里的 gitlink：
+          # 上游已把 librime 换成 nirenr/librime 的 trime2 魔改分支（12-18 起），
+          # 而 rime_jni.cc 的新代码依赖该分支独有的 API（AbortPendingTransaction、
+          # AddLogSink 的 std::function 版本…）。此前这里硬编码 1c0a468，把
+          # `git submodule update` 已经检出的 579bcc7d 又 checkout 回去，导致
+          # rime_jni.cc:767 no member named 'AbortPendingTransaction' 编译失败。
+          #
+          # 其余子模块仍按 sha 钉死，保持既有可复现性；它们与 1c0a468 基线兼容。
+          # 注意：librime 自 1.18.0 起把日志从 glog 换成 spdlog，上游同时删掉了
+          # jni/CMakeLists.txt 里的 add_subdirectory(librime/deps/glog)。若锁回
+          # 旧的 glog 版本(56737cd)，librime 的 ENABLE_LOGGING 默认 ON 会走
+          # find_package(Glog REQUIRED) → CMake Error: Could not find glog library。
           pin() {
             local path="$1" sha="$2"
             git -C "$path" checkout -q "$sha" 2>/dev/null || {
@@ -543,7 +551,29 @@ jobs:
               || { echo "::error::子模块 $path 无法锁定到 $sha"; exit 1; }
             echo "锁定 $path -> ${sha:0:7}"
           }
-          pin app/src/main/jni/librime           1c0a468e7fff2b2763400abe1e892ed66d08b00e
+          # 跟随 gitlink：取上游树里记录的 gitlink sha，不做版本覆盖。
+          pin_gitlink() {
+            local path="$1" sha
+            sha=$(git ls-files --stage -- "$path" | awk '{print $2}')
+            if [ -z "$sha" ]; then
+              echo "::error::取不到 $path 的 gitlink，无法确认版本"
+              exit 1
+            fi
+            # git submodule update 已按 gitlink 检出；这里只做事实校验，不做改写。
+            local head
+            head=$(git -C "$path" rev-parse HEAD 2>/dev/null || echo "")
+            if [ "$head" != "$sha" ]; then
+              echo "::warning::$path 当前是 ${head:0:7}，gitlink 是 ${sha:0:7}，按 gitlink 重新检出"
+              git -C "$path" checkout -q "$sha" 2>/dev/null || {
+                git -C "$path" fetch -q origin
+                git -C "$path" checkout -q "$sha"
+              }
+              test "$(git -C "$path" rev-parse HEAD)" = "$sha" \
+                || { echo "::error::子模块 $path 无法检出 gitlink $sha"; exit 1; }
+            fi
+            echo "跟随 gitlink $path -> ${sha:0:7}"
+          }
+          pin_gitlink app/src/main/jni/librime
           pin app/src/main/jni/OpenCC            025f371dc76b598d77384fbdab90c937471844d8
           pin app/src/main/jni/librime-octagram  57d18b9f58e5284bd891d559f6bdd16cf60341e9
           pin app/src/main/jni/librime-predict   920bd41ebf6f9bf6855d14fbe80212e54e749791
@@ -568,8 +598,9 @@ jobs:
       #   C. 两边都还没修               -> 注入 shim，日志→Java 通道恢复
       # 放在「拉取子模块」之后是必须的：B/C 要读 librime 子模块的源码。
       # 放在「计算 JNI 缓存 key」之前；注入改的是子模块内容，而缓存 key 只算
-      # librime_jni/ 与子模块 HEAD，所以缓存 key 版本已同步升到 v3（否则会复用
-      # 上一次「空注册」版本编出的 .so）。
+      # librime_jni/ 与子模块 HEAD，所以缓存 key 版本已同步升到 v4（v3 是旧的
+      # 函数指针 shim 时代，v4 起对应「跟随 gitlink + fork 探测」，两者产出的
+      # .so 不能混用）。
       - name: 补齐上游 rime::AddLogSink（现场判定，已修好则自动跳过）
         run: |
           set -e
@@ -581,6 +612,25 @@ jobs:
           fi
           if ! grep -qF 'rime::AddLogSink' "$SRC"; then
             echo "A. 上游已修正 rime_jni.cc（不再调用 rime::AddLogSink），跳过"
+            exit 0
+          fi
+          # fork 特征探测：上游 12-18 起把 librime 换成 nirenr/librime 的 trime2 魔改
+          # 分支，该分支自己实现了 AddLogSink（std::function 版）并新增
+          # AbortPendingTransaction。只要这两个符号里有任何一个存在，就说明用的是
+          # 魔改分支，绝不能再注入我们的函数指针版 shim —— 否则 logging.cc 里会出现
+          # AddLogSink 双重定义。
+          FORK_MARKS=0
+          if grep -rqF 'AbortPendingTransaction' "$LIB/src/rime/dict/user_dictionary.h" 2>/dev/null; then
+            FORK_MARKS=$((FORK_MARKS+1))
+            echo "探测到 fork 特征：user_dictionary.h 有 AbortPendingTransaction"
+          fi
+          if grep -rqF 'using LogSink = std::function' "$LIB/src/rime/logging.h" 2>/dev/null; then
+            FORK_MARKS=$((FORK_MARKS+1))
+            echo "探测到 fork 特征：logging.h 有 using LogSink = std::function"
+          fi
+          if [ "$FORK_MARKS" -gt 0 ]; then
+            echo "B0. 当前 librime 是上游魔改分支（自带 AddLogSink），跳过注入"
+            echo "    已用 patch 提示版本：$(git -C "$LIB" rev-parse --short HEAD 2>/dev/null || echo unknown)"
             exit 0
           fi
           python3 - "$LIB" <<'PYEOF'
@@ -731,7 +781,7 @@ jobs:
           # v3：向 librime 注入 AddLogSink 后子模块工作区变了，但 cache-hash 不算子模块
           #     源码内容（只算 librime_jni/ 与子模块 HEAD），必须升版本弃用此前
           #     「空注册」版 .so；以后每次注入/去掉注入都会换 key。
-          key: ${{ runner.os }}-trime-jni-patched-v3-${{ steps.cache-hash.outputs.native-cache-hash }}
+          key: ${{ runner.os }}-trime-jni-patched-v4-${{ steps.cache-hash.outputs.native-cache-hash }}
 
       - name: 构建 Release APK
         run: |
