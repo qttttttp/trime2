@@ -1,0 +1,42 @@
+--- a/app/src/main/java/com/osfans/trime/theme/Style.java
++++ b/app/src/main/java/com/osfans/trime/theme/Style.java
+@@ -96,10 +96,29 @@
+         return mTable.get(key).optint(def);
+     }
+ 
++    /**
++     * 是否是可当 ARGB 颜色用的数值。
++     *
++     * 不能直接用 isint()：上游 1.0.5 把 LuaJ 的 LuaInteger.isint() 从恒 true
++     * 改成了「v 落在 int 范围内」的检查，于是主题里按习惯写的
++     * 0xffffffff / 0x88dddddd / 0xffdddddd 这类「最高位为 1 且没写成负数」
++     * 的 ARGB 字面量（值都大于 Integer.MAX_VALUE）会被判成「不是整数」，
++     * getDrawable 的两个分支都不进，直接返回 null —— 按键背景连同
++     * stroke_width / stroke_color 描边一起消失。
++     * 写成 -1 就不受影响，正是因为它落在 int 范围内。
++     *
++     * 这里只看类型：Lua 的数值（LuaInteger 内部存 long，LuaDouble 存 double）
++     * 一律认作颜色，toint() 取低 32 位恰好还原 ARGB。
++     * 字符串不在此列，避免图片路径被当成颜色值。
++     */
++    private static boolean isColorNumber(LuaValue v) {
++        return v.type() == LuaValue.TNUMBER;
++    }
++
+     public Drawable getDrawable(String key) {
+         LuaValue v = mTable.get(key);
+         float radiusPx = getCornerRadius(0f);
+-        if (v.isint()) {
++        if (isColorNumber(v)) {
+             return createGradientDrawable(v.toint(),radiusPx,dp2px((float) mTable.get("stroke_width").optdouble(0)), mTable.get("stroke_color").optint(0));
+         } else if (v.isstring()) {
+             File file = Config.findStyleMedia(v.tojstring(), "images");
+@@ -111,7 +130,7 @@
+     public Drawable getDrawable(String key, int def) {
+         LuaValue v = mTable.get(key);
+         float radiusPx = getCornerRadius(0f);
+-        if (v.isint()) {
++        if (isColorNumber(v)) {
+             return createGradientDrawable(v.toint(),radiusPx,dp2px((float) mTable.get("stroke_width").optdouble(0)), mTable.get("stroke_color").optint(0));
+         } else if (v.isstring()) {
+             File file = Config.findStyleMedia(v.tojstring(), "images");
