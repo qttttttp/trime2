@@ -91,10 +91,10 @@ index 30c7ee7..f96c4ca 100644
  
  action_labels = {
 diff --git a/app/src/main/java/com/osfans/trime/AiClient.java b/app/src/main/java/com/osfans/trime/AiClient.java
-index 5882299..49b4a57 100644
+index 488ae63..2a18708 100644
 --- a/app/src/main/java/com/osfans/trime/AiClient.java
 +++ b/app/src/main/java/com/osfans/trime/AiClient.java
-@@ -30,9 +30,74 @@ public class AiClient {
+@@ -30,6 +30,12 @@ public class AiClient {
      private String mSystemPrompt;
      private String mPrompt;
      private String mExtraParams;
@@ -104,6 +104,10 @@ index 5882299..49b4a57 100644
 +    // false → 走 /chat/completions 的 input_audio / audio_url(多模态理解模型)
 +    private boolean mTranscribeMode = false;
 +    private boolean mTranscribeModeSet = false;
+     private final String cloudCacheId = java.util.UUID.randomUUID().toString();
+ 
+     public String cloudInputCacheKey() {
+@@ -59,6 +65,65 @@ public class AiClient {
  
      public void setModel(String model) {
          mModel = model;
@@ -169,7 +173,7 @@ index 5882299..49b4a57 100644
      }
  
      public void setSystemPrompt(String systemPrompt) {
-@@ -151,6 +216,108 @@ public class AiClient {
+@@ -177,6 +242,108 @@ public class AiClient {
          return session;
      }
  
@@ -278,7 +282,7 @@ index 5882299..49b4a57 100644
      // =========================================================================
      //  网络请求底层异步封装
      // =========================================================================
-@@ -452,19 +619,31 @@ public class AiClient {
+@@ -478,19 +645,31 @@ public class AiClient {
              textObj.addProperty("text", prompt != null && !prompt.isEmpty() ? prompt : "请将音频中的语音内容完整转写为文本，不要添加解释");
              contentArray.add(textObj);
  
