@@ -558,15 +558,19 @@ jobs:
       # （1c0a468 / a251145 / 56737cd 的 src/rime/logging.h、common.h 全无声明），
       # 于是构建卡在 rime_jni.cc:101 no type named 'AddLogSink' in namespace 'rime'。
       #
-      # 这里不打补丁、不改子模块，而是每次构建现场判定，只改工作区文件：
+      # 上游一直不修，这里替它把 AddLogSink 真正补齐：往 librime 的 logging.h 加声明、
+      # 往 logging.cc 加 sink 列表，并在 LogMessageToSink 里分发 —— 这样
+      # sendRimeProgressLog 能重新收到部署进度日志（而不是只让代码编过）。
+      # 每次构建现场判定，四种情况互斥且自动识别：
       #   A. rime_jni.cc 已不含该调用   -> 上游已修好，跳过（什么都不做）
-      #   B. librime 已声明 AddLogSink  -> 上游已补齐 API，原样保留，功能照旧
-      #   C. 两边都还没修               -> 就地降级为空注册，保证当前能编过
-      # 三种情况互斥且自动识别，上游哪天修好，下一次构建就自动回到原状。
-      # 放在「拉取子模块」之后是必须的：B 要读 librime 子模块的源码。
-      # 放在「计算 JNI 缓存 key」之前也是必须的：缓存 key 会对
-      # src/main/jni/librime_jni 下文件逐个算 sha256，改完再算才不会命中旧缓存。
-      - name: 兼容上游 rime::AddLogSink 缺失（现场判定，已修好则自动跳过）
+      #   B. librime 自身已有 AddLogSink -> 上游已补齐 API，原样保留，功能照旧
+      #   S. 上次构建已注入过（本地重跑）-> 幂等跳过，不重复注入
+      #   C. 两边都还没修               -> 注入 shim，日志→Java 通道恢复
+      # 放在「拉取子模块」之后是必须的：B/C 要读 librime 子模块的源码。
+      # 放在「计算 JNI 缓存 key」之前；注入改的是子模块内容，而缓存 key 只算
+      # librime_jni/ 与子模块 HEAD，所以缓存 key 版本已同步升到 v3（否则会复用
+      # 上一次「空注册」版本编出的 .so）。
+      - name: 补齐上游 rime::AddLogSink（现场判定，已修好则自动跳过）
         run: |
           set -e
           SRC=app/src/main/jni/librime_jni/rime_jni.cc
@@ -579,45 +583,140 @@ jobs:
             echo "A. 上游已修正 rime_jni.cc（不再调用 rime::AddLogSink），跳过"
             exit 0
           fi
-          if [ -d "$LIB/src" ] && grep -rqF 'AddLogSink' "$LIB/src" 2>/dev/null; then
-            echo "B. librime 已声明 AddLogSink，保留原调用，不做降级"
-            grep -rnF 'AddLogSink' "$LIB/src" 2>/dev/null | head -5 || true
-            exit 0
-          fi
-          echo "::warning::librime 无 AddLogSink 而 rime_jni.cc 仍在调用 -> 就地降级（部署进度退化为开始/成功/失败三态）"
-          python3 - <<'PYEOF'
-          import io, re, sys
-          path = "app/src/main/jni/librime_jni/rime_jni.cc"
-          with io.open(path, encoding="utf-8", newline="") as f:
-              src = f.read()
-          call = "rime::AddLogSink(sendRimeProgressLog);"
-          if call not in src:
-              print("调用形态已变化，未匹配到原句，不做修改")
+          python3 - "$LIB" <<'PYEOF'
+          import io, os, sys
+
+          MARK = "TRIME_SHIM_ADDLOGSINK"
+          lib = sys.argv[1]
+          hdr = os.path.join(lib, "src", "rime", "logging.h")
+          impl = os.path.join(lib, "src", "rime", "logging.cc")
+
+          def read(p):
+              with io.open(p, encoding="utf-8", newline="") as f:
+                  return f.read()
+
+          def write(p, s):
+              with io.open(p, "w", encoding="utf-8", newline="") as f:
+                  f.write(s)
+
+          if not (os.path.isfile(hdr) and os.path.isfile(impl)):
+              print("::error::librime 日志源码不在预期位置：%s / %s" % (hdr, impl))
+              sys.exit(1)
+
+          h = read(hdr)
+          c = read(impl)
+
+          if MARK in h and MARK in c:
+              print("S. 上一次构建已注入 AddLogSink shim，原样沿用（幂等跳过）")
               sys.exit(0)
-          # \r? 容忍 CRLF 工作区（CI 是 LF，本机 autocrlf=true 时是 CRLF）
-          m = re.search(r"^([ \t]*)" + re.escape(call) + r"[ \t]*\r?$", src, re.M)
-          if not m:
-              print("调用不在独立行内，无法安全替换，放弃修改")
-              sys.exit(0)
-          pad = m.group(1)
-          repl = "\n".join([
-              pad + "// 上游 ffa4e68 换 spdlog 时漏改此处：rime 命名空间下并无 AddLogSink",
-              pad + "// 这一 API（librime 1c0a468 的 logging.h / common.h 均无声明）。",
-              pad + "// 构建期就地降级为空注册：日志照旧进 logcat(tag: rime.trime)，",
-              pad + "// 部署进度退化为开始/成功/失败三态。上游补齐该 API 或改写此处后，",
-              pad + "// 下面这句就不再被匹配到，本次改动自然失效。",
-              pad + "(void)&sendRimeProgressLog;  // 保留引用，避免 unused-function 告警",
-          ])
-          out = src[:m.start()] + repl + src[m.end():]
-          assert "rime::AddLogSink(" not in out, "替换后仍残留 AddLogSink 调用"
-          assert "installRimeProgressLogSink" in out, "替换损坏了函数结构"
-          with io.open(path, "w", encoding="utf-8", newline="") as f:
-              f.write(out)
-          line = src[:m.start()].count("\n") + 1
-          print("已降级：%s 第 %d 行的 rime::AddLogSink 调用改为空注册" % (path, line))
+
+          # B：上游自己补了 AddLogSink（排除我们注入过的文件）
+          for root, dirs, files in os.walk(os.path.join(lib, "src")):
+              for name in files:
+                  if not name.endswith((".h", ".hpp", ".cc", ".cpp")):
+                      continue
+                  p = os.path.join(root, name)
+                  try:
+                      t = read(p)
+                  except Exception:
+                      continue
+                  if "AddLogSink" in t and MARK not in t:
+                      print("B. librime 自身已有 AddLogSink（%s），原样保留调用，不注入 shim" % os.path.relpath(p, lib))
+                      sys.exit(0)
+
+          # ---- 1) logging.h：在 LogMessageToSink 声明之后补 LogSinkFn / AddLogSink ----
+          anchor = "void LogMessageToSink("
+          i = h.find(anchor)
+          if i < 0:
+              print("::error::logging.h 未找到 LogMessageToSink 声明，无法注入")
+              sys.exit(1)
+          end = h.find(");", i)
+          if end < 0:
+              print("::error::logging.h 中 LogMessageToSink 声明未正常结束")
+              sys.exit(1)
+          end += 2
+          decl = """
+
+          // TRIME_SHIM_ADDLOGSINK(1)：上游 ffa4e68 换 spdlog 时只迁了 LogMessageToSink，
+          // 漏了另一半 —— rime_jni.cc 仍调用 rime::AddLogSink(sendRimeProgressLog) 把部署
+          // 进度回传 Java。这里补上真实实现：注册的 sink 在每条日志到达
+          // LogMessageToSink 时被调用（与 spdlog 输出并行）。
+          using LogSinkFn = void (*)(LogSeverity severity,
+                                     const char* file,
+                                     int line,
+                                     const std::string& message);
+          RIME_DLL void AddLogSink(LogSinkFn sink);
+          """
+          h_new = h[:end] + decl + h[end:]
+
+          # ---- 2) logging.cc：sink 列表 + 在 LogMessageToSink 里分发 + AddLogSink 定义 ----
+          g_anchor = "std::atomic<int> g_vlog_level{0};"
+          if g_anchor not in c:
+              print("::error::logging.cc 未找到 g_vlog_level，无法注入")
+              sys.exit(1)
+          c = c.replace(
+              g_anchor,
+              g_anchor + "\n// TRIME_SHIM_ADDLOGSINK(1)：外部注册的日志 sink（见 logging.h 的 AddLogSink）。\nstd::vector<LogSinkFn> g_log_sinks;",
+              1,
+          )
+
+          sig = "void LogMessageToSink(LogSeverity severity,"
+          i = c.find(sig)
+          if i < 0:
+              print("::error::logging.cc 未找到 LogMessageToSink 定义，无法注入")
+              sys.exit(1)
+          b = c.find("{", i)
+          if b < 0:
+              print("::error::logging.cc 中 LogMessageToSink 定义异常")
+              sys.exit(1)
+          b += 1
+          dispatch = """
+            // TRIME_SHIM_ADDLOGSINK(1)：先分发到外部 sink（rime_jni.cc 的部署进度回调），
+            // 不影响下面的 spdlog 输出。sink 抛异常/重入日志都不能破坏写盘。
+            {
+              std::vector<LogSinkFn> sinks;
+              {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                sinks = g_log_sinks;
+              }
+              static thread_local bool in_log_sink = false;
+              if (!in_log_sink) {
+                in_log_sink = true;
+                for (auto sink : sinks) {
+                  if (sink == nullptr) continue;
+                  try {
+                    sink(severity, file, line, message);
+                  } catch (...) {
+                  }
+                }
+                in_log_sink = false;
+              }
+            }
+          """
+          c = c[:b] + dispatch + c[b:]
+
+          tail = "}  // namespace rime"
+          t = c.rfind(tail)
+          if t < 0:
+              print("::error::logging.cc 未找到 namespace rime 结尾")
+              sys.exit(1)
+          defn = """// TRIME_SHIM_ADDLOGSINK(1)：见 logging.h。
+          void AddLogSink(LogSinkFn sink) {
+            if (sink == nullptr) return;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_log_sinks.push_back(sink);
+          }
+
+          """
+          c_new = c[:t] + defn + c[t:]
+
+          write(hdr, h_new)
+          write(impl, c_new)
+          print("C. 已向 librime 注入 AddLogSink 实现（logging.h + logging.cc）")
           PYEOF
-          echo "--- 降级后片段 ---"
-          grep -n -A6 'void installRimeProgressLogSink' "$SRC" || true
+          echo "--- 注入结果自检 ---"
+          grep -nF 'AddLogSink' "$LIB/src/rime/logging.h" || true
+          grep -nF 'AddLogSink' "$LIB/src/rime/logging.cc" || true
 
       - name: 计算 JNI 缓存 key
         id: cache-hash
@@ -629,8 +728,10 @@ jobs:
         id: jni-cache
         with:
           path: "app/prebuilt"
-          # v2：子模块已锁定到定版版本,旧缓存里的 .so 是别的子模块编出来的,必须弃用
-          key: ${{ runner.os }}-trime-jni-patched-v2-${{ steps.cache-hash.outputs.native-cache-hash }}
+          # v3：向 librime 注入 AddLogSink 后子模块工作区变了，但 cache-hash 不算子模块
+          #     源码内容（只算 librime_jni/ 与子模块 HEAD），必须升版本弃用此前
+          #     「空注册」版 .so；以后每次注入/去掉注入都会换 key。
+          key: ${{ runner.os }}-trime-jni-patched-v3-${{ steps.cache-hash.outputs.native-cache-hash }}
 
       - name: 构建 Release APK
         run: |
