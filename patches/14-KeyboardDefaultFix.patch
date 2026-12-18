@@ -1,0 +1,82 @@
+diff --git a/app/src/main/java/com/osfans/trime/Config.java b/app/src/main/java/com/osfans/trime/Config.java
+--- a/app/src/main/java/com/osfans/trime/Config.java
++++ b/app/src/main/java/com/osfans/trime/Config.java
+@@ -359,8 +359,38 @@
+         return "null";
+     }
+ 
++    /**
++     * 统一的「当前方案 id」。工程里 Rime.getRimeStatus().getSchemaId() 和
++     * Rime.getCurrentRimeSchema() 在切换方案/重新部署的瞬间会给出不同结果
++     * （后者常短暂返回 ".default"），偏好键因此读写到错误的位置。
++     */
++    public static String currentSchema() {
++        String s = "";
++        try {
++            s = Rime.getRimeStatus().getSchemaId();
++        } catch (Throwable ignored) {
++        }
++        if (TextUtils.isEmpty(s) || ".default".equals(s)) {
++            try {
++                s = Rime.getCurrentRimeSchema();
++            } catch (Throwable ignored) {
++            }
++        }
++        if (TextUtils.isEmpty(s) || ".default".equals(s)) {
++            try {
++                s = Function.getPref(LuaApplication.getInstance()).getString("select_schema_id", "");
++            } catch (Throwable ignored) {
++            }
++        }
++        return s == null ? "" : s;
++    }
++
+     public static String getKeyboard() {
+-        return getKeyboard(Rime.getCurrentRimeSchema());
++        // 纯读：不再往 ".default" 镜像键回写，避免只读动作污染偏好。
++        String schema = currentSchema();
++        String keyboard = getKeyboard(schema);
++        Log.w("config", "getKeyboard: " + schema + ";" + keyboard);
++        return keyboard;
+     }
+ 
+     public static String getKeyboard(String id) {
+@@ -391,16 +421,24 @@
+         setKeyboard(s, getKeyboardState());
+     }
+ 
++    /** 设置里点了具体键盘：写当前方案；方案 id 拿不到时不写脏键。 */
+     public static void setKeyboard(String s, KeyboardState state) {
+-        setKeyboard(Rime.getCurrentRimeSchema(), s, state);
++        String schema = currentSchema();
++        if (TextUtils.isEmpty(schema)) {
++            Log.w("config", "setKeyboard: 方案 id 为空，跳过写偏好");
++            return;
++        }
++        setKeyboard(schema, s, state);
+     }
+ 
+     public static void setKeyboard(String id, String s) {
+         setKeyboard(id, s, getKeyboardState());
+     }
+ 
++    /** 唯一的偏好写入点：id 为空跳过、s 为 null 归一成空串。 */
+     public static void setKeyboard(String id, String s, KeyboardState state) {
+-        Function.saveString(LuaApplication.getInstance(), state.key(getTheme(state) + "_" + id + "_keyboard"), s);
++        if (TextUtils.isEmpty(id)) return;
++        Function.saveString(LuaApplication.getInstance(), state.key(getTheme(state) + "_" + id + "_keyboard"), s == null ? "" : s);
+     }
+ 
+     public static void clearKeyboard(KeyboardState state) {
+diff --git a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
+--- a/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
++++ b/app/src/main/java/com/osfans/trime/dialog/KeyboardDialog.java
+@@ -44,7 +44,7 @@
+     public KeyboardDialog(Context context, KeyboardState state, Runnable saved) {
+         this.context = context; this.state = state; this.saved = saved;
+         theme = new File(Config.getThemeDir(Config.getTheme(state)));
+-        schema = Rime.getCurrentRimeSchema(); ui = new HomeAppearance(context, false);
++        schema = Config.currentSchema(); ui = new HomeAppearance(context, false);
+         LinearLayout content = column(); content.setPadding(dp(16), dp(4), dp(16), dp(4));
+         options = column(); TextView loading = ui.text("正在读取键盘…", 14, ui.muted, false); options.addView(loading);
+         ScrollView scroll = new ScrollView(context) {
