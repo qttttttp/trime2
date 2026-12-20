@@ -768,6 +768,539 @@ jobs:
           grep -nF 'AddLogSink' "$LIB/src/rime/logging.h" || true
           grep -nF 'AddLogSink' "$LIB/src/rime/logging.cc" || true
 
+      # 长输入不调频（两种模式，由方案 yaml 里的配置键切换）：
+      #   mode B  translator/max_syllables_with_user_dict: N
+      #           音节数 > N 时查询完全绕开用户词典 —— 只用 .table.bin 原始权重，
+      #           自造词在长句里不再出现。
+      #   mode C  translator/max_syllables_with_user_dict_tuning: N
+      #           音节数 > N 时用户词改用中性权重 —— 自造词仍然出现，只是回落到
+      #           「词库 count==1」的基准位次，不再因使用频次被抬高。
+      # 两键可只配一个；同时配且阈值相同时 mode B 优先。
+      # 补丁形态是「注入」而非 patches/ 里的 git patch：patches/ 在拉子模块
+      # 之前应用，那时 app/src/main/jni/librime 还不存在。
+      # 与上面 AddLogSink 独立：那个改 logging.*，这个改 dict/* + gear/*，互不覆盖。
+      - name: 注入长输入不调频（librime dict/gear 层，幂等）
+        run: |
+          set -e
+          LIB=app/src/main/jni/librime
+          if [ ! -d "$LIB/src/rime/gear" ] || [ ! -d "$LIB/src/rime/dict" ]; then
+            echo "::error::缺少 $LIB/src/rime/{gear,dict}，无法注入"
+            exit 1
+          fi
+          python3 - "$LIB" <<'PYEOF'
+          import io
+          import os
+          import sys
+
+          # TRIME_NO_TUNING_LONG_INPUT —— 长输入不调频（统一注入器，含两种模式）
+          #
+          #   用法: python inject_long_input.py <librime 根目录>
+          #
+          # 两种模式，用两个独立配置键选择，可只配一个：
+          #   mode B  max_syllables_with_user_dict: N
+          #           音节数 > N 时查询直接把 user_dict 置空 —— 完全绕开用户词典，
+          #           只用 .table.bin 的原始权重，自造词在长句里不再出现。
+          #   mode C  max_syllables_with_user_dict_tuning: N
+          #           音节数 > N 时用户词改用中性权重 —— 自造词仍然出现，只是回落到
+          #           「词库 count==1」的基准位次，不因使用频次被抬高。
+          #
+          # 两键同时配且阈值相同时 B 优先（user_dict 已被置空，C 自然不生效）。
+          #
+          # 幂等标记: TRIME_NO_TUNING_LONG_INPUT
+          # 让位检测: 上游若已自带任一 getter 或 CountSyllablesOnLongestPath，直接跳过。
+
+          lib = sys.argv[1] if len(sys.argv) > 1 else '.'
+
+          h_path = os.path.join(lib, 'src', 'rime', 'gear', 'translator_commons.h')
+          cc_path = os.path.join(lib, 'src', 'rime', 'gear', 'translator_commons.cc')
+          st_path = os.path.join(lib, 'src', 'rime', 'gear', 'script_translator.cc')
+          ud_h_path = os.path.join(lib, 'src', 'rime', 'dict', 'user_dictionary.h')
+          ud_cc_path = os.path.join(lib, 'src', 'rime', 'dict', 'user_dictionary.cc')
+
+          MARK = 'TRIME_NO_TUNING_LONG_INPUT'
+
+
+          def read(p):
+              with io.open(p, encoding='utf-8', newline='') as f:
+                  return f.read()
+
+
+          def write(p, s):
+              with io.open(p, 'w', encoding='utf-8', newline='') as f:
+                  f.write(s)
+
+
+          def die(msg):
+              print('::error::' + msg)
+              sys.exit(1)
+
+
+          for p in (h_path, cc_path, st_path, ud_h_path, ud_cc_path):
+              if not os.path.isfile(p):
+                  die('missing ' + p)
+
+          h = read(h_path)
+          cc = read(cc_path)
+          st = read(st_path)
+          udh = read(ud_h_path)
+          udcc = read(ud_cc_path)
+
+          # ---------- S. 幂等 ----------
+          if MARK in h and MARK in cc and MARK in st and MARK in udh and MARK in udcc:
+              print('S. already injected long-input no-tuning, skip (idempotent)')
+              sys.exit(0)
+
+          # ---------- B. 上游已自带 -> 让位 ----------
+          blockers = []
+          if 'CountSyllablesOnLongestPath' in st and MARK not in st:
+              blockers.append('CountSyllablesOnLongestPath')
+          if 'max_syllables_with_user_dict' in h and MARK not in h:
+              blockers.append('max_syllables_with_user_dict')
+          if 'max_syllables_with_user_dict_tuning' in h and MARK not in h:
+              blockers.append('max_syllables_with_user_dict_tuning')
+          if 'LookupUntuned' in udh and MARK not in udh:
+              blockers.append('LookupUntuned')
+          if blockers:
+              print('B. upstream already provides ' + ' / '.join(blockers) + ', skip')
+              sys.exit(0)
+
+
+          # ================= 1) user_dictionary.h =================
+          anchor = """  RIME_DLL size_t LookupWords(UserDictEntryIterator* result,
+                                        const string& input,
+                                        bool predictive,
+                                        size_t limit = 0,
+                                        string* resume_key = NULL);"""
+          if anchor not in udh:
+              die('user_dictionary.h 未找到 LookupWords 声明')
+          udh = udh.replace(anchor, anchor + """
+            // @@MARK@@：与 Lookup 等价，但用户词条一律使用中性权重
+            // （= 词库 count==1 的档位，见 .cc 的 UntunedWeight）。
+            // 自造词仍然出现在候选中，只是不再因为使用频次被抬高到词库词之前。
+            // 参数与 Lookup 一一对应，行为差异只在权重。
+            RIME_DLL an<UserDictEntryCollector> LookupUntuned(
+                const SyllableGraph& syllable_graph,
+                size_t start_pos,
+                size_t depth_limit = 0,
+                size_t predict_word_from_depth = 0,
+                double initial_credibility = 0.0);""", 1)
+
+          anchor = """  void DfsLookup(const SyllableGraph& syll_graph,
+                           size_t current_pos,
+                           const string& current_prefix,
+                           DfsState* state);"""
+          if anchor not in udh:
+              die('user_dictionary.h 未找到 DfsLookup 声明')
+          udh = udh.replace(anchor, anchor + """
+            an<UserDictEntryCollector> DoLookup(const SyllableGraph& syll_graph,
+                                                size_t start_pos,
+                                                size_t depth_limit,
+                                                size_t predict_word_from_depth,
+                                                double initial_credibility,
+                                                bool untuned);  // @@MARK@@""", 1)
+
+          anchor = """                         hash_map<int, DictEntryList>* result);
+            void RecruitPredictiveEntry(const CacheEntry& entry,"""
+          if anchor not in udh:
+              die('user_dictionary.h 未找到 RecruitCacheEntry 声明')
+          udh = udh.replace(anchor, """                         hash_map<int, DictEntryList>* result,
+                                   bool untuned = false);  // @@MARK@@
+            void RecruitPredictiveEntry(const CacheEntry& entry,""", 1)
+
+          anchor = """                              hash_map<int, DictEntryList>* result);
+            bool starts_with("""
+          if anchor not in udh:
+              die('user_dictionary.h 未找到 RecruitPredictiveEntry 声明')
+          udh = udh.replace(anchor, """                              hash_map<int, DictEntryList>* result,
+                                        bool untuned = false);  // @@MARK@@
+            bool starts_with(""", 1)
+
+
+          # ================= 2) user_dictionary.cc =================
+          anchor = """namespace rime {
+
+          struct DfsState {"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 namespace rime / struct DfsState')
+          udcc = udcc.replace(anchor, """namespace rime {
+
+          // @@MARK@@：中性权重。
+          //
+          // 语义 = 「该词条恰好被选中 1 次」时的权重，即词条刚被造出来、尚未积累任何
+          // 使用历史时的原始位次。用它替代 formula_p(commits, dee) 的结果，就等于把
+          // 所有用户词条回退到「都没用过」的同一起跑线：自造词照旧出现在候选里（这是
+          // 它唯一能被列出的途径），但不再靠使用频次把词库词挤到后面。
+          //
+          // 为什么不能直接算 formula_p(0, 1/t, t, 0)：
+          //   formula_p 里的 t 是 UserDictionary::tick_（全局累计提交次数，见 ud.cc 的
+          //   TickCount，随每次 UpdateTickCount 单调递增）。把它当基准点会让同一个词
+          //   的位次随词典使用时长漂移：t=1000 时算得 -30.4，t=50000 时 -10.9，等价于
+          //   词库计数的 0 档一路爬到 1869 档。同一个词今天和一年后排在两个位置，
+          //   这违背「只用词库原始调频」要求的稳定性，所以基准必须与时间无关。
+          //
+          // 取值依据（与词库侧刻度对齐）：
+          //   词库编译期 ShortDictEntry::weight = log(count)，见 dict_compiler.cc:119；
+          //   查询期 dictionary.cc:213 减去 kS = log(1e8) 归一到 DictEntry::weight。
+          //   于是「count == 1」恰好对应 -kS。取它作中性基准，语义就是「词库里只出现
+          //   一次的最低档词条」，是全部词库权重（约 -18.4 ~ -4.6）的下界。
+          //
+          // 结果：长输入下用户词一律退到该下界，同 code 位上的词库词全部排在它前面，
+          // 排序完全由词库原始权重决定；用户词之间权重全等，靠 stable_sort 保持 DB
+          // 遍历序（vocabulary.cc 的 DictEntry::operator< 在权重相等时直接返回 0）。
+          //
+          // credibility 属于拼写路径可信度（多拼写分歧、纠错罚分），与调频无关，
+          // 必须原样保留，否则会误伤纠错候选的相对次序。
+          constexpr double kLogOneOverDictScale = -18.420680743952367;  // -log(1e8)
+
+          inline double UntunedWeight(double credibility) {
+            return kLogOneOverDictScale + credibility;
+          }
+
+          struct DfsState {""", 1)
+
+          anchor = """  TickCount present_tick;
+            Code code;"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 DfsState 字段')
+          udcc = udcc.replace(anchor, """  TickCount present_tick;
+            // @@MARK@@：为真时所有用户词条回落到同一中性权重，抹掉调频差异。
+            bool untuned = false;
+            Code code;""", 1)
+
+          anchor = """      syllabary ? &full_code : nullptr);
+            if (e) {
+              if (syllabary) {"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitEntry 主体')
+          udcc = udcc.replace(anchor, """      syllabary ? &full_code : nullptr);
+            if (e) {
+              // @@MARK@@：中性权重 —— 等价于「该词从未被用过」时的原始位次。
+              // 同一 code 位上的用户词条因此退到词库词之后，不再靠使用频次顶到前面；
+              // 但词条本身仍然被列出（自造词只有这条路能出），只是位次回到原始水平。
+              // credibility 属于拼写可信度而非调频，原样保留。
+              if (untuned)
+                e->weight = UntunedWeight(credibility.back());
+              if (syllabary) {""", 1)
+
+          anchor = """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
+                                                 size_t end_pos,
+                                                 const Code& code,
+                                                 TickCount present_tick,
+                                                 double credibility,
+                                                 double quality_len,
+                                                 hash_map<int, DictEntryList>* result) {"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitCacheEntry 定义')
+          udcc = udcc.replace(anchor, """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
+                                                 size_t end_pos,
+                                                 const Code& code,
+                                                 TickCount present_tick,
+                                                 double credibility,
+                                                 double quality_len,
+                                                 hash_map<int, DictEntryList>* result,
+                                                 bool untuned) {""", 1)
+
+          anchor = """  e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+            e->quality_len = quality_len;"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitCacheEntry 权重赋值')
+          udcc = udcc.replace(anchor, """  // @@MARK@@：长输入时抹掉调频差，所有用户词条回落到同一基准权重。
+            e->weight = untuned ? UntunedWeight(credibility)
+                                : log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+            e->quality_len = quality_len;""", 1)
+
+          anchor = """    TickCount present_tick,
+              double credibility,
+              double quality_len,
+              hash_map<int, DictEntryList>* result) {
+            // Build numeric code from entry's string code"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 定义')
+          udcc = udcc.replace(anchor, """    TickCount present_tick,
+              double credibility,
+              double quality_len,
+              hash_map<int, DictEntryList>* result,
+              bool untuned) {
+            // Build numeric code from entry's string code""", 1)
+
+          anchor = """  // Recruit with the numeric code
+            RecruitCacheEntry(entry, end_pos, numeric_code, present_tick, credibility,
+                              quality_len, result);"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 转发点')
+          udcc = udcc.replace(anchor, """  // Recruit with the numeric code
+            // @@MARK@@：预测词同样走中性权重（内部就是 RecruitCacheEntry，一处覆盖两条路径）。
+            RecruitCacheEntry(entry, end_pos, numeric_code, present_tick, credibility,
+                              quality_len, result, untuned);""", 1)
+
+          anchor = """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
+                                    state->credibility.back(), state->quality_len.back(),
+                                    &state->query_result);"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 CacheLookup recruit lambda')
+          udcc = udcc.replace(anchor, """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
+                                    state->credibility.back(), state->quality_len.back(),
+                                    &state->query_result, state->untuned);""", 1)
+
+          anchor = """            RecruitPredictiveEntry(
+                          entry, end_pos, state->depth(), state->present_tick,
+                          state->credibility.back(), state->quality_len.back(),
+                          &state->query_result);"""
+          if anchor not in udcc:
+              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 调用点')
+          udcc = udcc.replace(anchor, """            RecruitPredictiveEntry(
+                          entry, end_pos, state->depth(), state->present_tick,
+                          state->credibility.back(), state->quality_len.back(),
+                          &state->query_result, state->untuned);""", 1)
+
+          old_lookup = """an<UserDictEntryCollector> UserDictionary::Lookup(
+              const SyllableGraph& syll_graph,
+              size_t start_pos,
+              size_t depth_limit,
+              size_t predict_word_from_depth,
+              double initial_credibility) {
+            if (!table_ || !prism_ || !loaded() ||
+                start_pos >= syll_graph.interpreted_length)
+              return nullptr;
+            DfsState state;
+            state.depth_limit = depth_limit;"""
+          new_lookup = """an<UserDictEntryCollector> UserDictionary::Lookup(
+              const SyllableGraph& syll_graph,
+              size_t start_pos,
+              size_t depth_limit,
+              size_t predict_word_from_depth,
+              double initial_credibility) {
+            return DoLookup(syll_graph, start_pos, depth_limit, predict_word_from_depth,
+                            initial_credibility, false);
+          }
+
+          // @@MARK@@：同一套检索流程，只把 untuned 置真，让用户词条权重落到中性基准。
+          an<UserDictEntryCollector> UserDictionary::LookupUntuned(
+              const SyllableGraph& syll_graph,
+              size_t start_pos,
+              size_t depth_limit,
+              size_t predict_word_from_depth,
+              double initial_credibility) {
+            return DoLookup(syll_graph, start_pos, depth_limit, predict_word_from_depth,
+                            initial_credibility, true);
+          }
+
+          an<UserDictEntryCollector> UserDictionary::DoLookup(
+              const SyllableGraph& syll_graph,
+              size_t start_pos,
+              size_t depth_limit,
+              size_t predict_word_from_depth,
+              double initial_credibility,
+              bool untuned) {
+            if (!table_ || !prism_ || !loaded() ||
+                start_pos >= syll_graph.interpreted_length)
+              return nullptr;
+            DfsState state;
+            state.untuned = untuned;
+            state.depth_limit = depth_limit;"""
+          if old_lookup not in udcc:
+              die('user_dictionary.cc 未找到 Lookup 定义')
+          udcc = udcc.replace(old_lookup, new_lookup, 1)
+
+
+          # ================= 3) translator_commons.h =================
+          anchor = """  const hash_set<string>& blacklist() { return blacklist_; }"""
+          if anchor not in h:
+              die('translator_commons.h 未找到 blacklist')
+          h = h.replace(anchor, anchor + """
+            // @@MARK@@ mode B：输入音节数上限，超过则查询完全绕开用户词典。<=0 不生效。
+            int max_syllables_with_user_dict() const {
+              return max_syllables_with_user_dict_;
+            }
+            // @@MARK@@ mode C：输入音节数上限，超过则用户词改用中性权重。<=0 不生效。
+            int max_syllables_with_user_dict_tuning() const {
+              return max_syllables_with_user_dict_tuning_;
+            }""", 1)
+
+          anchor = """  double sentence_cutoff_threshold_ = 0.1;"""
+          if anchor not in h:
+              die('translator_commons.h 未找到 sentence_cutoff_threshold_')
+          h = h.replace(anchor, anchor + """
+            int max_syllables_with_user_dict_ = 0;         // @@MARK@@ mode B
+            int max_syllables_with_user_dict_tuning_ = 0;  // @@MARK@@ mode C""", 1)
+
+
+          # ================= 4) translator_commons.cc =================
+          anchor = """    config->GetDouble(ticket.name_space + "/sentence_cutoff_threshold",
+                                &sentence_cutoff_threshold_);"""
+          if anchor not in cc:
+              die('translator_commons.cc 未找到 sentence_cutoff_threshold')
+          cc = cc.replace(anchor, anchor + """
+              config->GetInt(ticket.name_space + "/max_syllables_with_user_dict",
+                             &max_syllables_with_user_dict_);  // @@MARK@@ mode B
+              config->GetInt(ticket.name_space + "/max_syllables_with_user_dict_tuning",
+                             &max_syllables_with_user_dict_tuning_);  // @@MARK@@ mode C""", 1)
+
+
+          # ================= 5) script_translator.cc =================
+          # 5a. 音节计数器：整段独家提供（不依赖任何一方预先注入）
+          anchor = """}  // anonymous namespace
+
+          class ScriptSyllabifier : public PhraseSyllabifier {"""
+          if anchor not in st:
+              die('script_translator.cc 未找到匿名命名空间锚点')
+          st = st.replace(anchor, """}  // anonymous namespace
+
+          namespace {
+
+          // @@MARK@@(1)：音节图无环、边只向右，map 键升序即拓扑序。
+          // 返回起点到 interpreted_length 的最长路径音节数。
+          //
+          // 取最长路是对歧义切分刻意偏保守的一侧：例如 "xianqu" 既可切成 xian+qu
+          // （2 音节）也可 x+i+an+qu，最长路得 3 音节。歧义时宁可判为长句，即宁可
+          // 保留调频、也不误砍短句的调频体验。
+          size_t CountSyllablesOnLongestPath(const SyllableGraph& graph) {
+            if (graph.edges.empty())
+              return 0;
+            map<size_t, size_t> best;  // 顶点位置 -> 到达该处的最大音节数
+            best[graph.edges.begin()->first] = 0;
+            for (const auto& from : graph.edges) {
+              auto base = best.find(from.first);
+              if (base == best.end())
+                continue;
+              for (const auto& to : from.second) {
+                const size_t depth = base->second + 1;
+                auto it = best.find(to.first);
+                if (it == best.end())
+                  best.emplace(to.first, depth);
+                else if (depth > it->second)
+                  it->second = depth;
+              }
+            }
+            auto target = best.find(graph.interpreted_length);
+            return target == best.end() ? 0 : target->second;
+          }
+
+          }  // namespace
+
+          class ScriptSyllabifier : public PhraseSyllabifier {""", 1)
+
+          # 5b. Evaluate：先算音节数，再依次套 mode B / mode C
+          anchor = """bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+            size_t consumed = syllabifier_->BuildSyllableGraph(*dict->prism());
+            const auto& syllable_graph = syllabifier_->syllable_graph();
+            bool predict_word"""
+          if anchor not in st:
+              die('script_translator.cc 未找到 Evaluate 签名')
+          st = st.replace(anchor, """bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
+            size_t consumed = syllabifier_->BuildSyllableGraph(*dict->prism());
+            const auto& syllable_graph = syllabifier_->syllable_graph();
+            // @@MARK@@(2)：长输入按配置走两种模式之一，短句完全不受影响。
+            const size_t syllable_count = CountSyllablesOnLongestPath(syllable_graph);
+            // mode B：直接绕开用户词典，自造词在长句里不再出现。
+            if (user_dict && translator_->max_syllables_with_user_dict() > 0 &&
+                syllable_count >
+                    static_cast<size_t>(translator_->max_syllables_with_user_dict())) {
+              user_dict = nullptr;
+            }
+            // mode C：保留自造词，只把调频权重抹平。
+            const bool untuned =
+                user_dict && translator_->max_syllables_with_user_dict_tuning() > 0 &&
+                syllable_count >
+                    static_cast<size_t>(translator_->max_syllables_with_user_dict_tuning());
+            bool predict_word""", 1)
+
+          anchor = """  if (user_dict) {
+              const size_t kUnlimitedDepth = 0;
+              const size_t kNumSyllablesToPredictWord = 4;
+              user_phrase_ =
+                  user_dict->Lookup(syllable_graph, 0, kUnlimitedDepth,
+                                    predict_word ? kNumSyllablesToPredictWord : 0);
+            }"""
+          if anchor not in st:
+              die('script_translator.cc 未找到 user_phrase_ 查询块')
+          st = st.replace(anchor, """  if (user_dict) {
+              const size_t kUnlimitedDepth = 0;
+              const size_t kNumSyllablesToPredictWord = 4;
+              // @@MARK@@(3)：mode C 生效时走中性权重版本。
+              const size_t predict_from =
+                  predict_word ? kNumSyllablesToPredictWord : 0;
+              user_phrase_ = untuned ? user_dict->LookupUntuned(
+                                           syllable_graph, 0, kUnlimitedDepth,
+                                           predict_from)
+                                     : user_dict->Lookup(syllable_graph, 0,
+                                                         kUnlimitedDepth, predict_from);
+            }""", 1)
+
+          # 5c. PrepareForMakingSentence：同一套判定，否则造句路径里用户词仍带原调频
+          anchor = """WordGraph ScriptTranslation::PrepareForMakingSentence(
+              Dictionary* dict,
+              UserDictionary* user_dict) {
+            const int kMaxSyllablesForUserPhraseQuery = 5;
+            const auto& syllable_graph = syllabifier_->syllable_graph();
+            WordGraph graph;
+            for (const auto& x : syllable_graph.edges) {
+              auto& same_start_pos = graph[x.first];
+              if (user_dict) {
+                EnrollEntries(same_start_pos,
+                              user_dict->Lookup(syllable_graph, x.first,
+                                                kMaxSyllablesForUserPhraseQuery));
+              }"""
+          if anchor not in st:
+              die('script_translator.cc 未找到 PrepareForMakingSentence')
+          st = st.replace(anchor, """WordGraph ScriptTranslation::PrepareForMakingSentence(
+              Dictionary* dict,
+              UserDictionary* user_dict) {
+            const int kMaxSyllablesForUserPhraseQuery = 5;
+            const auto& syllable_graph = syllabifier_->syllable_graph();
+            // @@MARK@@(4)：造句路径沿用同一判定，否则长句里用户词仍带原调频权重。
+            const size_t syllable_count = CountSyllablesOnLongestPath(syllable_graph);
+            if (user_dict && translator_->max_syllables_with_user_dict() > 0 &&
+                syllable_count >
+                    static_cast<size_t>(translator_->max_syllables_with_user_dict())) {
+              user_dict = nullptr;
+            }
+            const bool untuned =
+                user_dict && translator_->max_syllables_with_user_dict_tuning() > 0 &&
+                syllable_count >
+                    static_cast<size_t>(translator_->max_syllables_with_user_dict_tuning());
+            WordGraph graph;
+            for (const auto& x : syllable_graph.edges) {
+              auto& same_start_pos = graph[x.first];
+              if (user_dict) {
+                EnrollEntries(
+                    same_start_pos,
+                    untuned ? user_dict->LookupUntuned(syllable_graph, x.first,
+                                                       kMaxSyllablesForUserPhraseQuery)
+                            : user_dict->Lookup(syllable_graph, x.first,
+                                                kMaxSyllablesForUserPhraseQuery));
+              }""", 1)
+
+
+          # ================= 占位符落地 + 自检 =================
+          h = h.replace('@@MARK@@', MARK)
+          cc = cc.replace('@@MARK@@', MARK)
+          st = st.replace('@@MARK@@', MARK)
+          udh = udh.replace('@@MARK@@', MARK)
+          udcc = udcc.replace('@@MARK@@', MARK)
+
+          for name, text in (('translator_commons.h', h), ('translator_commons.cc', cc),
+                             ('script_translator.cc', st),
+                             ('user_dictionary.h', udh), ('user_dictionary.cc', udcc)):
+              if MARK not in text:
+                  die(name + ' 注入后缺少标记，已中止')
+              if '@@MARK@@' in text:
+                  die(name + ' 残留占位符，已中止')
+
+          write(h_path, h)
+          write(cc_path, cc)
+          write(st_path, st)
+          write(ud_h_path, udh)
+          write(ud_cc_path, udcc)
+          print('C. 已注入「长输入不调频」统一版（5 文件，mode B/C 由配置切换）')
+          PYEOF
+          echo "--- 注入结果自检 ---"
+          grep -nF 'max_syllables_with_user_dict' "$LIB/src/rime/gear/translator_commons.h" || true
+          grep -nF 'max_syllables_with_user_dict' "$LIB/src/rime/gear/translator_commons.cc" || true
+          grep -nF 'CountSyllablesOnLongestPath' "$LIB/src/rime/gear/script_translator.cc" || true
+          grep -nF 'LookupUntuned' "$LIB/src/rime/dict/user_dictionary.h" || true
+          grep -nF 'UntunedWeight' "$LIB/src/rime/dict/user_dictionary.cc" || true
+
       - name: 计算 JNI 缓存 key
         id: cache-hash
         run: |
@@ -781,7 +1314,12 @@ jobs:
           # v3：向 librime 注入 AddLogSink 后子模块工作区变了，但 cache-hash 不算子模块
           #     源码内容（只算 librime_jni/ 与子模块 HEAD），必须升版本弃用此前
           #     「空注册」版 .so；以后每次注入/去掉注入都会换 key。
-          key: ${{ runner.os }}-trime-jni-patched-v4-${{ steps.cache-hash.outputs.native-cache-hash }}
+          # v5：再注入「长输入关调频」（gear/translator_commons.* + script_translator.cc），
+          #     同理必须弃用 v4 的 .so —— cache-hash 看不到子模块源码改动。
+          # v6：「长输入不调频」升级为统一版，覆盖范围扩大到 dict/user_dictionary.*，
+          #     并新增 LookupUntuned 导出符号。符号表和 v5 的 .so 不兼容，必须换 key，
+          #     否则会命中带旧符号表的缓存导致链接期报 undefined reference。
+          key: ${{ runner.os }}-trime-jni-patched-v6-${{ steps.cache-hash.outputs.native-cache-hash }}
 
       - name: 构建 Release APK
         run: |
