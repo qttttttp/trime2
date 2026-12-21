@@ -807,7 +807,7 @@ jobs:
           # 两键同时配且阈值相同时 B 优先（user_dict 已被置空，C 自然不生效）。
           #
           # 幂等标记: TRIME_NO_TUNING_LONG_INPUT
-          # 让位检测: 上游若已自带任一 getter 或 CountSyllablesOnLongestPath，直接跳过。
+          # 让位检测: 上游若已自带任一 getter 或 CountSyllablesOfAutoSegmentation，直接跳过。
 
           lib = sys.argv[1] if len(sys.argv) > 1 else '.'
 
@@ -852,8 +852,8 @@ jobs:
 
           # ---------- B. 上游已自带 -> 让位 ----------
           blockers = []
-          if 'CountSyllablesOnLongestPath' in st and MARK not in st:
-              blockers.append('CountSyllablesOnLongestPath')
+          if 'CountSyllablesOfAutoSegmentation' in st and MARK not in st:
+              blockers.append('CountSyllablesOfAutoSegmentation')
           if 'max_syllables_with_user_dict' in h and MARK not in h:
               blockers.append('max_syllables_with_user_dict')
           if 'max_syllables_with_user_dict_tuning' in h and MARK not in h:
@@ -1148,32 +1148,41 @@ jobs:
 
           namespace {
 
-          // @@MARK@@(1)：音节图无环、边只向右，map 键升序即拓扑序。
-          // 返回起点到 interpreted_length 的最长路径音节数。
-          //
-          // 取最长路是对歧义切分刻意偏保守的一侧：例如 "xianqu" 既可切成 xian+qu
-          // （2 音节）也可 x+i+an+qu，最长路得 3 音节。歧义时宁可判为长句，即宁可
-          // 保留调频、也不误砍短句的调频体验。
-          size_t CountSyllablesOnLongestPath(const SyllableGraph& graph) {
-            if (graph.edges.empty())
+          // @@MARK@@(1)：按 rime 界面「自动分段」的同一规则数音节。
+          // 取舍与 syllabify_dfs（GetPreeditString 用的那个）完全一致：
+          // 每一步优先吞下更长的音节（favor longer spellings），走不通才回退。
+          // 所以数出来就是用户肉眼在候选预编辑里看到的音节段数：
+          //   pianzi -> pian'zi （2 段，不是 pi'an'zi 的 3 段）
+          //   nihao  -> ni'hao   （2 段）
+          //   shijie -> shi'jie  （2 段）
+          //   zehen'qiang'li -> ze'hen'qiang'li （4 段）
+          // 节拍与 syllabify_dfs 同序：edges 的 end_pos 降序即先试长音节。
+          const size_t kNoSyllablePath = static_cast<size_t>(-1);
+
+          size_t WalkAutoSegmentation(const SyllableGraph& graph,
+                                      size_t pos,
+                                      size_t target) {
+            if (pos == target)
               return 0;
-            map<size_t, size_t> best;  // 顶点位置 -> 到达该处的最大音节数
-            best[graph.edges.begin()->first] = 0;
-            for (const auto& from : graph.edges) {
-              auto base = best.find(from.first);
-              if (base == best.end())
+            auto it = graph.edges.find(pos);
+            if (it == graph.edges.end())
+              return kNoSyllablePath;
+            for (const auto& edge : boost::adaptors::reverse(it->second)) {
+              if (edge.first > target)
                 continue;
-              for (const auto& to : from.second) {
-                const size_t depth = base->second + 1;
-                auto it = best.find(to.first);
-                if (it == best.end())
-                  best.emplace(to.first, depth);
-                else if (depth > it->second)
-                  it->second = depth;
-              }
+              const size_t rest = WalkAutoSegmentation(graph, edge.first, target);
+              if (rest != kNoSyllablePath)
+                return rest + 1;
             }
-            auto target = best.find(graph.interpreted_length);
-            return target == best.end() ? 0 : target->second;
+            return kNoSyllablePath;
+          }
+
+          size_t CountSyllablesOfAutoSegmentation(const SyllableGraph& graph) {
+            const size_t target = graph.interpreted_length;
+            if (target == 0)
+              return 0;
+            const size_t count = WalkAutoSegmentation(graph, 0, target);
+            return count == kNoSyllablePath ? 0 : count;
           }
 
           }  // namespace
@@ -1191,7 +1200,7 @@ jobs:
             size_t consumed = syllabifier_->BuildSyllableGraph(*dict->prism());
             const auto& syllable_graph = syllabifier_->syllable_graph();
             // @@MARK@@(2)：长输入按配置走两种模式之一，短句完全不受影响。
-            const size_t syllable_count = CountSyllablesOnLongestPath(syllable_graph);
+            const size_t syllable_count = CountSyllablesOfAutoSegmentation(syllable_graph);
             // mode B：直接绕开用户词典，自造词在长句里不再出现。
             if (user_dict && translator_->max_syllables_with_user_dict() > 0 &&
                 syllable_count >
@@ -1249,7 +1258,7 @@ jobs:
             const int kMaxSyllablesForUserPhraseQuery = 5;
             const auto& syllable_graph = syllabifier_->syllable_graph();
             // @@MARK@@(4)：造句路径沿用同一判定，否则长句里用户词仍带原调频权重。
-            const size_t syllable_count = CountSyllablesOnLongestPath(syllable_graph);
+            const size_t syllable_count = CountSyllablesOfAutoSegmentation(syllable_graph);
             if (user_dict && translator_->max_syllables_with_user_dict() > 0 &&
                 syllable_count >
                     static_cast<size_t>(translator_->max_syllables_with_user_dict())) {
@@ -1297,7 +1306,7 @@ jobs:
           echo "--- 注入结果自检 ---"
           grep -nF 'max_syllables_with_user_dict' "$LIB/src/rime/gear/translator_commons.h" || true
           grep -nF 'max_syllables_with_user_dict' "$LIB/src/rime/gear/translator_commons.cc" || true
-          grep -nF 'CountSyllablesOnLongestPath' "$LIB/src/rime/gear/script_translator.cc" || true
+          grep -nF 'CountSyllablesOfAutoSegmentation' "$LIB/src/rime/gear/script_translator.cc" || true
           grep -nF 'LookupUntuned' "$LIB/src/rime/dict/user_dictionary.h" || true
           grep -nF 'UntunedWeight' "$LIB/src/rime/dict/user_dictionary.cc" || true
 
@@ -1319,7 +1328,10 @@ jobs:
           # v6：「长输入不调频」升级为统一版，覆盖范围扩大到 dict/user_dictionary.*，
           #     并新增 LookupUntuned 导出符号。符号表和 v5 的 .so 不兼容，必须换 key，
           #     否则会命中带旧符号表的缓存导致链接期报 undefined reference。
-          key: ${{ runner.os }}-trime-jni-patched-v6-${{ steps.cache-hash.outputs.native-cache-hash }}
+                    # v7：音节计数从「最长路径」改为「与界面自动分段同序」（长音节优先，
+          #     pianzi -> pian'zi 而不是 pi'an'zi）。导出符号未变，但 .so 内的
+          #     判定结果变了，不换 key 会继续命中旧逻辑的缓存。
+          key: ${{ runner.os }}-trime-jni-patched-v7-${{ steps.cache-hash.outputs.native-cache-hash }}
 
       - name: 构建 Release APK
         run: |
