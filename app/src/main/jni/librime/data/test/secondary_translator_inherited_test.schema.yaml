@@ -1,0 +1,5 @@
+__include: secondary_translator_only_test.schema:/
+schema:
+  schema_id: secondary_translator_inherited_test
+  name: Inherited secondary translator with custom patch
+  version: "1"
