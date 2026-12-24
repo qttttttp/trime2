@@ -865,15 +865,146 @@ jobs:
               sys.exit(0)
 
 
-          # ================= 1) user_dictionary.h =================
-          anchor = """  RIME_DLL size_t LookupWords(UserDictEntryIterator* result,
+          # ================= 1) user_dictionary.h / 2) user_dictionary.cc =================
+          # CI 检出的 nirenr/librime@3593033 把旧版 RecruitCacheEntry / RecruitPredictiveEntry
+          # 重构成单一 CreateDictEntry 权重入口；按源码布局自动选择注入路径，两套都支持。
+          ci_layout = ('RecruitCacheEntry' not in udh and 'void RecruitEntry(' in udcc)
+
+          if ci_layout:
+              anchor = """  an<UserDictEntryCollector> Lookup(const SyllableGraph& syllable_graph,
+                                              size_t start_pos,
+                                              size_t depth_limit = 0,
+                                              size_t predict_word_from_depth = 0,
+                                              double initial_credibility = 0.0);"""
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 Lookup 声明')
+              udh = udh.replace(anchor, anchor + """
+            // @@MARK@@：与 Lookup 等价，但用户词条一律使用中性权重
+            // （= 词库 count==1 的档位，见 .cc 的 UntunedWeight）。
+            // 自造词仍然出现在候选中，只是不再因为使用频次被抬高到词库词之前。
+            an<UserDictEntryCollector> LookupUntuned(
+                const SyllableGraph& syllable_graph,
+                size_t start_pos,
+                size_t depth_limit = 0,
+                size_t predict_word_from_depth = 0,
+                double initial_credibility = 0.0);""", 1)
+
+              anchor = """  static an<DictEntry> CreateDictEntry(const string& key,
+                                                 const string& value,
+                                                 TickCount present_tick,
+                                                 double credibility = 0.0,
+                                                 double quality_len = 0.0,
+                                                 string* full_code = nullptr);"""
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 CreateDictEntry 声明')
+              udh = udh.replace(anchor, """  static an<DictEntry> CreateDictEntry(const string& key,
+                                                 const string& value,
+                                                 TickCount present_tick,
+                                                 double credibility = 0.0,
+                                                 double quality_len = 0.0,
+                                                 string* full_code = nullptr,
+                                                 bool untuned = false);  // @@MARK@@""", 1)
+
+              anchor = """  void DfsLookup(const SyllableGraph& syll_graph,
+                           size_t current_pos,
+                           const string& current_prefix,
+                           DfsState* state);"""
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 DfsLookup 声明')
+              udh = udh.replace(anchor, anchor + """
+            an<UserDictEntryCollector> DoLookup(const SyllableGraph& syll_graph,
+                                                size_t start_pos,
+                                                size_t depth_limit,
+                                                size_t predict_word_from_depth,
+                                                double initial_credibility,
+                                                bool untuned);  // @@MARK@@""", 1)
+
+              anchor = """namespace rime {
+
+          struct DfsState {"""
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 namespace rime / struct DfsState')
+              udcc = udcc.replace(anchor, """namespace rime {
+
+          // @@MARK@@：中性权重。
+          //
+          // 语义 = 「该词条恰好被选中 1 次」时的权重，即词条刚被造出来、尚未积累任何
+          // 使用历史时的原始位次。用它替代 algo::formula_p(...) 的结果，就等于把所有
+          // 用户词条回退到「都没用过」的同一起跑线：自造词照旧出现在候选里，但不再靠
+          // 使用频次把词库词挤到后面。
+          //
+          // 为什么不能直接算 formula_p(0, 1/t, t, 0)：
+          //   t 是 UserDictionary::tick_（全局累计提交次数，随每次 UpdateTickCount 单调
+          //   递增），会让同一个词的位次随词典使用时长漂移，违背「只用词库原始调频」的
+          //   稳定性要求，所以基准必须与时间无关。
+          //
+          // 取值依据（与词库侧刻度对齐）：
+          //   词库编译期 ShortDictEntry::weight = log(count)；查询期减去 kS = log(1e8)
+          //   归一到 DictEntry::weight。于是「count == 1」恰好对应 -kS，是全部词库权重
+          //   的下界。取它作中性基准，长输入下用户词一律退到该下界，排序完全由词库原始
+          //   权重决定；用户词之间权重全等，靠稳定排序保持 DB 遍历序。
+          //
+          // credibility 属于拼写路径可信度（多拼写分歧、纠错罚分），与调频无关，
+          // 必须原样保留，否则会误伤纠错候选的相对次序。
+          constexpr double kLogOneOverDictScale = -18.420680743952367;  // -log(1e8)
+
+          inline double UntunedWeight(double credibility) {
+            return kLogOneOverDictScale + credibility;
+          }
+
+          struct DfsState {""", 1)
+
+              anchor = """  TickCount present_tick;
+            Code code;"""
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 DfsState 字段')
+              udcc = udcc.replace(anchor, """  TickCount present_tick;
+            // @@MARK@@：为真时所有用户词条回落到同一中性权重，抹掉调频差异。
+            bool untuned = false;
+            Code code;""", 1)
+
+              anchor = """  auto e = UserDictionary::CreateDictEntry(
+                key, value, present_tick, credibility.back(), quality_len.back(),
+                syllabary ? &full_code : nullptr);"""
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 DfsState::RecruitEntry 主体')
+              udcc = udcc.replace(anchor, """  auto e = UserDictionary::CreateDictEntry(
+                key, value, present_tick, credibility.back(), quality_len.back(),
+                syllabary ? &full_code : nullptr, untuned);  // @@MARK@@""", 1)
+
+              anchor = """an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
+                                                        const string& value,
+                                                        TickCount present_tick,
+                                                        double credibility,
+                                                        double quality_len,
+                                                        string* full_code) {"""
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 CreateDictEntry 定义')
+              udcc = udcc.replace(anchor, """an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
+                                                        const string& value,
+                                                        TickCount present_tick,
+                                                        double credibility,
+                                                        double quality_len,
+                                                        string* full_code,
+                                                        bool untuned) {""", 1)
+
+              anchor = """  e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+            e->quality_len = quality_len;"""
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 CreateDictEntry 权重赋值')
+              udcc = udcc.replace(anchor, """  // @@MARK@@：长输入时抹掉调频差，所有用户词条回落到同一基准权重。
+            e->weight = untuned ? UntunedWeight(credibility)
+                                : log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+            e->quality_len = quality_len;""", 1)
+          else:
+              anchor = """  RIME_DLL size_t LookupWords(UserDictEntryIterator* result,
                                         const string& input,
                                         bool predictive,
                                         size_t limit = 0,
                                         string* resume_key = NULL);"""
-          if anchor not in udh:
-              die('user_dictionary.h 未找到 LookupWords 声明')
-          udh = udh.replace(anchor, anchor + """
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 LookupWords 声明')
+              udh = udh.replace(anchor, anchor + """
             // @@MARK@@：与 Lookup 等价，但用户词条一律使用中性权重
             // （= 词库 count==1 的档位，见 .cc 的 UntunedWeight）。
             // 自造词仍然出现在候选中，只是不再因为使用频次被抬高到词库词之前。
@@ -885,13 +1016,13 @@ jobs:
                 size_t predict_word_from_depth = 0,
                 double initial_credibility = 0.0);""", 1)
 
-          anchor = """  void DfsLookup(const SyllableGraph& syll_graph,
+              anchor = """  void DfsLookup(const SyllableGraph& syll_graph,
                            size_t current_pos,
                            const string& current_prefix,
                            DfsState* state);"""
-          if anchor not in udh:
-              die('user_dictionary.h 未找到 DfsLookup 声明')
-          udh = udh.replace(anchor, anchor + """
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 DfsLookup 声明')
+              udh = udh.replace(anchor, anchor + """
             an<UserDictEntryCollector> DoLookup(const SyllableGraph& syll_graph,
                                                 size_t start_pos,
                                                 size_t depth_limit,
@@ -899,30 +1030,29 @@ jobs:
                                                 double initial_credibility,
                                                 bool untuned);  // @@MARK@@""", 1)
 
-          anchor = """                         hash_map<int, DictEntryList>* result);
+              anchor = """                         hash_map<int, DictEntryList>* result);
             void RecruitPredictiveEntry(const CacheEntry& entry,"""
-          if anchor not in udh:
-              die('user_dictionary.h 未找到 RecruitCacheEntry 声明')
-          udh = udh.replace(anchor, """                         hash_map<int, DictEntryList>* result,
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 RecruitCacheEntry 声明')
+              udh = udh.replace(anchor, """                         hash_map<int, DictEntryList>* result,
                                    bool untuned = false);  // @@MARK@@
             void RecruitPredictiveEntry(const CacheEntry& entry,""", 1)
 
-          anchor = """                              hash_map<int, DictEntryList>* result);
+              anchor = """                              hash_map<int, DictEntryList>* result);
             bool starts_with("""
-          if anchor not in udh:
-              die('user_dictionary.h 未找到 RecruitPredictiveEntry 声明')
-          udh = udh.replace(anchor, """                              hash_map<int, DictEntryList>* result,
+              if anchor not in udh:
+                  die('user_dictionary.h 未找到 RecruitPredictiveEntry 声明')
+              udh = udh.replace(anchor, """                              hash_map<int, DictEntryList>* result,
                                         bool untuned = false);  // @@MARK@@
             bool starts_with(""", 1)
 
 
-          # ================= 2) user_dictionary.cc =================
-          anchor = """namespace rime {
+              anchor = """namespace rime {
 
           struct DfsState {"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 namespace rime / struct DfsState')
-          udcc = udcc.replace(anchor, """namespace rime {
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 namespace rime / struct DfsState')
+              udcc = udcc.replace(anchor, """namespace rime {
 
           // @@MARK@@：中性权重。
           //
@@ -958,21 +1088,21 @@ jobs:
 
           struct DfsState {""", 1)
 
-          anchor = """  TickCount present_tick;
+              anchor = """  TickCount present_tick;
             Code code;"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 DfsState 字段')
-          udcc = udcc.replace(anchor, """  TickCount present_tick;
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 DfsState 字段')
+              udcc = udcc.replace(anchor, """  TickCount present_tick;
             // @@MARK@@：为真时所有用户词条回落到同一中性权重，抹掉调频差异。
             bool untuned = false;
             Code code;""", 1)
 
-          anchor = """      syllabary ? &full_code : nullptr);
+              anchor = """      syllabary ? &full_code : nullptr);
             if (e) {
               if (syllabary) {"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitEntry 主体')
-          udcc = udcc.replace(anchor, """      syllabary ? &full_code : nullptr);
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitEntry 主体')
+              udcc = udcc.replace(anchor, """      syllabary ? &full_code : nullptr);
             if (e) {
               // @@MARK@@：中性权重 —— 等价于「该词从未被用过」时的原始位次。
               // 同一 code 位上的用户词条因此退到词库词之后，不再靠使用频次顶到前面；
@@ -982,16 +1112,16 @@ jobs:
                 e->weight = UntunedWeight(credibility.back());
               if (syllabary) {""", 1)
 
-          anchor = """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
+              anchor = """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
                                                  size_t end_pos,
                                                  const Code& code,
                                                  TickCount present_tick,
                                                  double credibility,
                                                  double quality_len,
                                                  hash_map<int, DictEntryList>* result) {"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitCacheEntry 定义')
-          udcc = udcc.replace(anchor, """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitCacheEntry 定义')
+              udcc = udcc.replace(anchor, """void UserDictionary::RecruitCacheEntry(const CacheEntry& entry,
                                                  size_t end_pos,
                                                  const Code& code,
                                                  TickCount present_tick,
@@ -1000,55 +1130,55 @@ jobs:
                                                  hash_map<int, DictEntryList>* result,
                                                  bool untuned) {""", 1)
 
-          anchor = """  e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
+              anchor = """  e->weight = log(weight > 0 ? weight : DBL_EPSILON) + credibility;
             e->quality_len = quality_len;"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitCacheEntry 权重赋值')
-          udcc = udcc.replace(anchor, """  // @@MARK@@：长输入时抹掉调频差，所有用户词条回落到同一基准权重。
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitCacheEntry 权重赋值')
+              udcc = udcc.replace(anchor, """  // @@MARK@@：长输入时抹掉调频差，所有用户词条回落到同一基准权重。
             e->weight = untuned ? UntunedWeight(credibility)
                                 : log(weight > 0 ? weight : DBL_EPSILON) + credibility;
             e->quality_len = quality_len;""", 1)
 
-          anchor = """    TickCount present_tick,
+              anchor = """    TickCount present_tick,
               double credibility,
               double quality_len,
               hash_map<int, DictEntryList>* result) {
             // Build numeric code from entry's string code"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 定义')
-          udcc = udcc.replace(anchor, """    TickCount present_tick,
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitPredictiveEntry 定义')
+              udcc = udcc.replace(anchor, """    TickCount present_tick,
               double credibility,
               double quality_len,
               hash_map<int, DictEntryList>* result,
               bool untuned) {
             // Build numeric code from entry's string code""", 1)
 
-          anchor = """  // Recruit with the numeric code
+              anchor = """  // Recruit with the numeric code
             RecruitCacheEntry(entry, end_pos, numeric_code, present_tick, credibility,
                               quality_len, result);"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 转发点')
-          udcc = udcc.replace(anchor, """  // Recruit with the numeric code
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitPredictiveEntry 转发点')
+              udcc = udcc.replace(anchor, """  // Recruit with the numeric code
             // @@MARK@@：预测词同样走中性权重（内部就是 RecruitCacheEntry，一处覆盖两条路径）。
             RecruitCacheEntry(entry, end_pos, numeric_code, present_tick, credibility,
                               quality_len, result, untuned);""", 1)
 
-          anchor = """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
+              anchor = """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
                                     state->credibility.back(), state->quality_len.back(),
                                     &state->query_result);"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 CacheLookup recruit lambda')
-          udcc = udcc.replace(anchor, """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 CacheLookup recruit lambda')
+              udcc = udcc.replace(anchor, """        RecruitCacheEntry(entry, end_pos, state->code, state->present_tick,
                                     state->credibility.back(), state->quality_len.back(),
                                     &state->query_result, state->untuned);""", 1)
 
-          anchor = """            RecruitPredictiveEntry(
+              anchor = """            RecruitPredictiveEntry(
                           entry, end_pos, state->depth(), state->present_tick,
                           state->credibility.back(), state->quality_len.back(),
                           &state->query_result);"""
-          if anchor not in udcc:
-              die('user_dictionary.cc 未找到 RecruitPredictiveEntry 调用点')
-          udcc = udcc.replace(anchor, """            RecruitPredictiveEntry(
+              if anchor not in udcc:
+                  die('user_dictionary.cc 未找到 RecruitPredictiveEntry 调用点')
+              udcc = udcc.replace(anchor, """            RecruitPredictiveEntry(
                           entry, end_pos, state->depth(), state->present_tick,
                           state->credibility.back(), state->quality_len.back(),
                           &state->query_result, state->untuned);""", 1)
@@ -1331,7 +1461,10 @@ jobs:
                     # v7：音节计数从「最长路径」改为「与界面自动分段同序」（长音节优先，
           #     pianzi -> pian'zi 而不是 pi'an'zi）。导出符号未变，但 .so 内的
           #     判定结果变了，不换 key 会继续命中旧逻辑的缓存。
-          key: ${{ runner.os }}-trime-jni-patched-v7-${{ steps.cache-hash.outputs.native-cache-hash }}
+          # v8：注入器适配 CI 检出的 nirenr/librime@3593033（CreateDictEntry 单一
+          #     权重入口），新增 LookupUntuned / DoLookup 导出符号；必须换 key 防止
+          #     命中旧 .so 缓存导致链接期 undefined reference。
+          key: ${{ runner.os }}-trime-jni-patched-v8-${{ steps.cache-hash.outputs.native-cache-hash }}
 
       - name: 构建 Release APK
         run: |
