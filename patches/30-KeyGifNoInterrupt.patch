@@ -1,16 +1,48 @@
+diff --git a/app/src/main/java/com/osfans/trime/editor/EditorActivity.java b/app/src/main/java/com/osfans/trime/editor/EditorActivity.java
+index 3251ba7..6a5ac66 100644
+--- a/app/src/main/java/com/osfans/trime/editor/EditorActivity.java
++++ b/app/src/main/java/com/osfans/trime/editor/EditorActivity.java
+@@ -817,7 +817,7 @@ private Parsed parse(String input,boolean show,String base){Parsed r=new Parsed(
+             case "text_size": return "字号"; case "pressed": return "按下状态";
+             case "functional": return "功能键"; case "enter": return "回车键";
+             case "candidate": return "候选栏"; case "comment": return "注释";
+-            case "space": return "空格键"; case "enter2": return "备用回车键"; case "popup": return "弹出键盘"; case "symbol": return "符号面板"; case "clipboard": return "剪贴板"; case "toolbar": return "工具栏"; case "preedit": return "预编辑"; case "composition": return "悬浮窗口"; case "hint": return "助记"; case "preview": return "按键预览"; case "mask": return "遮罩"; case "margins": return "外边距"; case "padding": return "内边距"; case "elevation": return "阴影高度"; case "shadow_color": return "阴影颜色"; case "stroke_width": return "描边宽度"; case "stroke_color": return "描边颜色"; case "scale_x": return "水平缩放"; case "scale_y": return "垂直缩放"; case "translation_x": return "水平位移"; case "translation_y": return "垂直位移"; case "translation_z": return "Z 轴位移"; case "offset_x": return "水平偏移"; case "offset_y": return "垂直偏移"; case "show": return "显示"; case "font": return "字体"; case "gravity": return "对齐方式"; case "long_click_time": return "长按时间（ms）"; case "repeat_click_time": return "连击间隔（ms）"; case "left": return "左"; case "right": return "右"; case "top": return "上"; case "bottom": return "下"; case "up": return "上方"; case "down": return "下方"; case "expanded": return "展开面板"; case "indicator_color": return "指示器颜色"; case "vibration_enabled": return "振动开关"; case "sound_enabled": return "声音开关";
++            case "space": return "空格键"; case "enter2": return "备用回车键"; case "popup": return "弹出键盘"; case "symbol": return "符号面板"; case "clipboard": return "剪贴板"; case "toolbar": return "工具栏"; case "preedit": return "预编辑"; case "composition": return "悬浮窗口"; case "hint": return "助记"; case "preview": return "按键预览"; case "mask": return "遮罩"; case "gif_max_active": return "同时播放的动画数量"; case "gif_max_duration": return "动画最长保留时长（ms）"; case "margins": return "外边距"; case "padding": return "内边距"; case "elevation": return "阴影高度"; case "shadow_color": return "阴影颜色"; case "stroke_width": return "描边宽度"; case "stroke_color": return "描边颜色"; case "scale_x": return "水平缩放"; case "scale_y": return "垂直缩放"; case "translation_x": return "水平位移"; case "translation_y": return "垂直位移"; case "translation_z": return "Z 轴位移"; case "offset_x": return "水平偏移"; case "offset_y": return "垂直偏移"; case "show": return "显示"; case "font": return "字体"; case "gravity": return "对齐方式"; case "long_click_time": return "长按时间（ms）"; case "repeat_click_time": return "连击间隔（ms）"; case "left": return "左"; case "right": return "右"; case "top": return "上"; case "bottom": return "下"; case "up": return "上方"; case "down": return "下方"; case "expanded": return "展开面板"; case "indicator_color": return "指示器颜色"; case "vibration_enabled": return "振动开关"; case "sound_enabled": return "声音开关";
+             case "inline": return "预编辑显示模式";case "position": return "悬浮窗口位置";case "movable": return "窗口移动方式";case "min_length": return "悬浮词最小长度";case "max_length": return "每行最大字数";case "sticky_lines": return "固定显示行数";case "max_entries": return "最大候选词条数";case "cloud_max_entries": return "最大云候选词条数";case "all_phrases": return "显示所有匹配词语";case "border": return "边框宽度";case "line_spacing": return "候选行间距";case "line_spacing_multiplier": return "候选行间距倍数";case "use_cursor": return "跟随光标定位";case "start": return "前缀";case "move": return "光标标记";case "end": return "后缀";case "letter_spacing": return "字间距";case "sep": return "候选分隔符";case "align": return "组件对齐方式";case "when": return "按钮显示条件";
+             default: return key;
+         }
+@@ -1710,7 +1710,7 @@ private Parsed parse(String input,boolean show,String base){Parsed r=new Parsed(
+         String vibrationNote = vibrationHelp(p);
+         if (vibrationNote != null) text(box, vibrationNote);
+         if(old.isboolean()){Switch toggle=new Switch(this);toggle.setText("启用");toggle.setChecked(old.toboolean());box.addView(toggle);toggle.setOnCheckedChangeListener((v,on)->{selected[0]=Boolean.toString(on);temporaryPreview(live,p,selected[0]);});}
+-        else {String n=p.substring(p.lastIndexOf('.')+1);double start=old.todouble();boolean fractional=n.startsWith("scale_")||n.equals("line_spacing_multiplier")||n.equals("letter_spacing")||start!=Math.rint(start);double step=fractional?.01:1;double min=n.startsWith("translation_")||n.startsWith("offset_")||n.equals("letter_spacing")?-100:n.endsWith("entries")?-1:0;double max=p.contains("vibration_effect.2.")?255:n.endsWith("_time")||p.contains("vibration_effect.1.")?3000:n.startsWith("scale_")||n.equals("line_spacing_multiplier")?3:n.contains("height")||n.contains("width")?800:n.equals("text_size")?80:n.equals("column_count")?20:100;GlassFields.Field glassField=GlassFields.field(n);if(glassField!=null){min=glassField.min;max=glassField.max;step=glassField.step;fractional=step<1;}min=Math.min(min,start);max=Math.max(max,start);final boolean decimal=fractional;final String format=glassField==null?"%.2f":"%.3f";final double lo=min,hi=max,increment=Math.max(step,(max-min)/20000d);TextView number=ui.label(selected[0],20,ui.accent,true);box.addView(number);SeekBar seek=new SeekBar(this);seek.setMax(Math.max(1,(int)Math.ceil((max-min)/increment)));seek.setProgress((int)Math.round((start-min)/increment));box.addView(seek);text(box,"范围："+min+" ～ "+max);seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}public void onProgressChanged(SeekBar b,int progress,boolean user){if(!user)return;double v=Math.min(hi,lo+progress*increment);selected[0]=decimal?String.format(Locale.US,format,v):Long.toString(Math.round(v));number.setText(selected[0]);temporaryPreview(live,p,selected[0]);}});}
++        else {String n=p.substring(p.lastIndexOf('.')+1);double start=old.todouble();boolean fractional=n.startsWith("scale_")||n.equals("line_spacing_multiplier")||n.equals("letter_spacing")||start!=Math.rint(start);double step=fractional?.01:1;double min=n.startsWith("translation_")||n.startsWith("offset_")||n.equals("letter_spacing")?-100:n.endsWith("entries")?-1:0;double max=p.contains("vibration_effect.2.")?255:n.endsWith("_time")||p.contains("vibration_effect.1.")?3000:n.startsWith("scale_")||n.equals("line_spacing_multiplier")?3:n.contains("height")||n.contains("width")?800:n.equals("text_size")?80:n.equals("column_count")?20:n.equals("gif_max_active")?16:n.equals("gif_max_duration")?3000:100;GlassFields.Field glassField=GlassFields.field(n);if(glassField!=null){min=glassField.min;max=glassField.max;step=glassField.step;fractional=step<1;}min=Math.min(min,start);max=Math.max(max,start);final boolean decimal=fractional;final String format=glassField==null?"%.2f":"%.3f";final double lo=min,hi=max,increment=Math.max(step,(max-min)/20000d);TextView number=ui.label(selected[0],20,ui.accent,true);box.addView(number);SeekBar seek=new SeekBar(this);seek.setMax(Math.max(1,(int)Math.ceil((max-min)/increment)));seek.setProgress((int)Math.round((start-min)/increment));box.addView(seek);text(box,"范围："+min+" ～ "+max);seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}public void onProgressChanged(SeekBar b,int progress,boolean user){if(!user)return;double v=Math.min(hi,lo+progress*increment);selected[0]=decimal?String.format(Locale.US,format,v):Long.toString(Math.round(v));number.setText(selected[0]);temporaryPreview(live,p,selected[0]);}});}
+         box.addView(live);previewFocused(live);new AlertDialog.Builder(this).setTitle(propertyTitle(p)).setView(wrap(box)).setNegativeButton("取消",null).setNeutralButton("清除设置",(d,w)->changePalette(p,"nil",true)).setPositiveButton("应用",(d,w)->changePalette(p,selected[0],false)).show();
+     }
+     private LuaValue inherited(String p,String field){String path=p+"."+field;if(mode==1&&palette==model&&paletteGroups!=null){PaletteGroupSnapshot.Field cached=paletteGroups.field(path);if(cached!=null)return cached.actual;}return previewResolver().value(path);}
 diff --git a/app/src/main/java/com/osfans/trime/editor/PaletteCapabilities.java b/app/src/main/java/com/osfans/trime/editor/PaletteCapabilities.java
-index 3a47db2..8ffdfec 100644
+index 3a47db2..34147b2 100644
 --- a/app/src/main/java/com/osfans/trime/editor/PaletteCapabilities.java
 +++ b/app/src/main/java/com/osfans/trime/editor/PaletteCapabilities.java
-@@ -11,7 +11,7 @@ final class PaletteCapabilities {
+@@ -11,7 +11,9 @@ final class PaletteCapabilities {
      private static final Set<String> FACE = set("background text_color text_size font gravity offset_x offset_y corner_radius corner_radii stroke_color stroke_width elevation shadow_color press_animation_duration release_animation_duration");
      private static final Set<String> PRESSED = set("background text_color corner_radius corner_radii stroke_color stroke_width shadow_color scale_x scale_y translation_x translation_y translation_z");
      private static final Set<String> PREVIEW = set("background text_color text_size corner_radius corner_radii stroke_color stroke_width elevation shadow_color width height scale_x scale_y animation_duration");
 -    private static final Set<String> MASK = set("background corner_radius corner_radii stroke_color stroke_width width height show scale_x scale_y translation_x translation_y translation_z press_animation_duration release_animation_duration");
 +    private static final Set<String> MASK = set("background corner_radius corner_radii stroke_color stroke_width width height show scale_x scale_y translation_x translation_y translation_z press_animation_duration release_animation_duration gif_max_active gif_max_duration");
++    /** GIF 只有键盘内的按键会画，这两个上限也只在这些样式上开放。 */
++    private static final Set<String> GIF_LIMIT = set("gif_max_active gif_max_duration");
      private static final Set<String> HINT = set("show text_color text_size font offset_x offset_y");
      private static final Set<String> FEEDBACK = set("sound_enabled sound_effect vibration_enabled");
      private static final Set<String> COMPOSITION_KEY = set("background text_color text_size corner_radius corner_radii hint.text_color hint.text_size pressed.hint.text_color");
+@@ -72,6 +74,7 @@ final class PaletteCapabilities {
+             if((s.equals("width")||s.equals("height"))&&popup)return true;
+             boolean hasEvent=keyboard||popup||toolbar&&toolbarEvents||owner.equals("symbol.key")||owner.equals("clipboard.key")||owner.equals("candidate.expanded.key");
+             if(s.equals("long_click_time")||s.equals("repeat_click_time"))return hasEvent;
++            if(GIF_LIMIT.contains(s))return keyboard||popup;
+             if(s.startsWith("preview."))return (keyboard||popup)&&(PREVIEW.contains(s.substring(8))||s.equals("preview.glass_preview")||GlassFields.previewMaterial(s.substring(8)));
+             if(s.startsWith("pressed.mask."))return (keyboard||popup)&&MASK.contains(s.substring(13));
+             if(s.startsWith("pressed."))return PRESSED.contains(s.substring(8));
 diff --git a/app/src/main/java/com/osfans/trime/editor/PaletteOrder.java b/app/src/main/java/com/osfans/trime/editor/PaletteOrder.java
 index 10fbc8c..28473d6 100644
 --- a/app/src/main/java/com/osfans/trime/editor/PaletteOrder.java
@@ -25,17 +57,23 @@ index 10fbc8c..28473d6 100644
      private static final Map<String,Integer> HINT_RANK=ranks(Arrays.asList("show","text_color","pressed","text_size","font","gravity","offset_x","offset_y","up","down","left","right"));
      private static final Map<String,Integer> EDGE_RANK=ranks(Arrays.asList("left","top","right","bottom"));
 diff --git a/app/src/main/java/com/osfans/trime/editor/PaletteProperties.java b/app/src/main/java/com/osfans/trime/editor/PaletteProperties.java
-index aea674d..78a8683 100644
+index aea674d..6c92497 100644
 --- a/app/src/main/java/com/osfans/trime/editor/PaletteProperties.java
 +++ b/app/src/main/java/com/osfans/trime/editor/PaletteProperties.java
-@@ -53,6 +53,7 @@ final class PaletteProperties {
+@@ -53,10 +53,12 @@ final class PaletteProperties {
          String preview=p+".preview";background(preview);shadow(preview);num(preview,"text_color",0xff000000L);num(preview,"text_size",18);num(preview,"width height",48);num(preview,"scale_x scale_y",1);bool(preview,"glass_preview",false);glassMaterial(preview,true);num(preview,"animation_duration",100);
          String mask=pressed+".mask";background(mask);num(mask,"width height",48);bool(mask,"show",true);transforms(mask);
          num(mask,"press_animation_duration",100);num(mask,"release_animation_duration",150);
-+        num(mask,"gif_max_active",4);num(mask,"gif_max_duration",0);
++        // 0 = 跟随上一级（按键样式 → keyboard 段 → 样式根级），只有正数才是本键的独立上限。
++        num(mask,"gif_max_active gif_max_duration",0);
          hint(p+".hint",false);hint(p+".long_click",false);for(String d:new String[]{"up","down","left","right"})hint(p+".hint."+d,true);
      }
      private PaletteProperties(List<LuaValue> defaults){
+-        str("","name author version description","");num("","background",0xffddddddL);num("","height",288);bool("","shared_background",false);str("","shared_background_image","");
++        str("","name author version description","");num("","background",0xffddddddL);num("","height",288);bool("","shared_background",false);str("","shared_background_image","");num("","gif_max_active",4);num("","gif_max_duration",0);
+         num("","corner_radius",0);fields.put("corner_radii",LuaValue.NIL);
+         bool("","background_blur",false);num("","background_blur_radius",24);num("","background_blur_fallback_color",0xffddddddL);
+         box("keyboard");num("keyboard","height",240);str("keyboard","font","");
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/GifMaskDrawable.java b/app/src/main/java/com/osfans/trime/keyboard/GifMaskDrawable.java
 index a8a9f9b..6022338 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/GifMaskDrawable.java
@@ -149,10 +187,10 @@ index a8a9f9b..6022338 100644
          unscheduleSelf(this);
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/GifMaskPool.java b/app/src/main/java/com/osfans/trime/keyboard/GifMaskPool.java
 new file mode 100644
-index 0000000..75dcdf9
+index 0000000..fb27590
 --- /dev/null
 +++ b/app/src/main/java/com/osfans/trime/keyboard/GifMaskPool.java
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,94 @@
 +package com.osfans.trime.keyboard;
 +
 +import android.os.SystemClock;
@@ -175,6 +213,8 @@ index 0000000..75dcdf9
 +    }
 +
 +    public static final int DEFAULT_MAX_ACTIVE = 4;
++    /** 上限保护：再大也会挤爆帧缓存，超过这个数量按这个数量算。 */
++    public static final int MAX_ACTIVE_LIMIT = 16;
 +
 +    private static final class Entry {
 +        final Player player;
@@ -246,7 +286,7 @@ index 0000000..75dcdf9
 +    }
 +}
 diff --git a/app/src/main/java/com/osfans/trime/keyboard/KeyView.java b/app/src/main/java/com/osfans/trime/keyboard/KeyView.java
-index a33ea42..62e50d7 100644
+index a33ea42..771612b 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/KeyView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/KeyView.java
 @@ -21,6 +21,7 @@ import android.graphics.drawable.RippleDrawable;
@@ -320,7 +360,7 @@ index a33ea42..62e50d7 100644
                  ((Animatable) bg).start();
              }
          } else {
-@@ -302,6 +334,56 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
+@@ -302,6 +334,71 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
          }
      }
  
@@ -330,12 +370,27 @@ index a33ea42..62e50d7 100644
 +        mGifReleased = false;
 +        mGifActive = true;
 +        gif.start();
-+        int maxActive = mMaskStyle.get("gif_max_active").optint(GifMaskPool.DEFAULT_MAX_ACTIVE);
-+        int maxAge = mMaskStyle.get("gif_max_duration").optint(0);
++        int maxActive = gifLimit("gif_max_active", GifMaskPool.DEFAULT_MAX_ACTIVE);
++        // 上限过大会让成片的按键同时解码，逐帧内存也随之失控；这里收敛到合理区间。
++        maxActive = Math.max(1, Math.min(GifMaskPool.MAX_ACTIVE_LIMIT, maxActive));
++        int maxAge = gifLimit("gif_max_duration", 0);
 +        long now = SystemClock.uptimeMillis();
 +        mGifDeadline = maxAge > 0 ? now + maxAge : Long.MAX_VALUE;
 +        if (maxAge > 0) postDelayed(mGifEndRunnable, maxAge);
 +        GifMaskPool.acquire(this, maxActive, maxAge);
++    }
++
++    /**
++     * 取动画数量/时长上限，依次回退：按键 mask 段 → 按键样式（含 key 段继承）→ 样式根级。
++     * 只认正数，0 与缺省一律视为「沿用下一级」，这样单键不写也能跟随全局设置。
++     */
++    private int gifLimit(String key, int def) {
++        int value = mMaskStyle.get(key).optint(0);
++        if (value > 0) return value;
++        value = mKeyStyle.get(key).optint(0);
++        if (value > 0) return value;
++        value = ThemeManager.getStyle().get(key).optint(0);
++        return value > 0 ? value : def;
 +    }
 +
 +    /** 结束本次 GIF 播放：淡出遮罩、停止帧动画并归还名额。 */
@@ -377,7 +432,7 @@ index a33ea42..62e50d7 100644
      @Override
      public void setSelected(boolean selected) {
          mSelected = selected;
-@@ -513,6 +595,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
+@@ -513,6 +610,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
      protected void onDetachedFromWindow() {
          // ====== 新增：取消遮罩动画 ======
          if (mMaskView != null) {
@@ -389,7 +444,7 @@ index a33ea42..62e50d7 100644
              mMaskView.animate().cancel();
              Drawable bg = mMaskView.getBackground();
              if (bg instanceof Animatable) {
-@@ -545,6 +632,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
+@@ -545,6 +647,11 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
              setPressed(false);
          // setPressed(false) can start the release transition; do not leave it on a detached view.
          if (mMaskView != null) {
@@ -401,7 +456,7 @@ index a33ea42..62e50d7 100644
              mMaskView.animate().cancel();
              Drawable bg = mMaskView.getBackground();
              if (bg instanceof Animatable) ((Animatable) bg).stop();
-@@ -942,6 +1034,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
+@@ -942,6 +1049,9 @@ public class KeyView extends FrameLayout implements View.OnClickListener {
                  // 默认兜底：半透明黑色遮罩
                  mMaskView.setBackgroundColor(0x33000000);
              }
