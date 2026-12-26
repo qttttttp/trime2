@@ -1,0 +1,14 @@
+schema:
+  schema_id: secondary_translator_only_test
+  name: Secondary translator without main dictionary
+  version: "1"
+engine:
+  translators:
+    - table_translator@secondary
+speller:
+  algebra:
+    - xform/^zhong$/main_zhong/
+secondary:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_only
+  algebra: []
