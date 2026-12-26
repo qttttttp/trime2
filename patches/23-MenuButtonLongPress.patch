@@ -1,12 +1,13 @@
-diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
+diff --git a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
+index 63649db..2f4c54f 100644
 --- a/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
 +++ b/app/src/main/java/com/osfans/trime/keyboard/MenuKeyboardView.java
-@@ -53,11 +53,23 @@
+@@ -54,11 +54,23 @@ public final class MenuKeyboardView extends LinearLayout {
      private final LinearLayout header,body;
      private final ScrollView scroll;
      private final java.util.Set<String> menuOptions;
--    private enum Page { MENU,SWITCHES,GROUPS,SCHEMES,THEMES,STYLES,SCRIPTS,TOOLS }
-+    private enum Page { MENU,SWITCHES,GROUPS,SCHEMES,THEMES,STYLES,SCRIPTS,TOOLS,PRESETS }
+-    private enum Page { MENU,SWITCHES,EFFECTS,GROUPS,SCHEMES,THEMES,STYLES,SCRIPTS,TOOLS }
++    private enum Page { MENU,SWITCHES,EFFECTS,GROUPS,SCHEMES,THEMES,STYLES,SCRIPTS,TOOLS,PRESETS }
      private Page page=Page.MENU;
      private MenuAppearanceChoices appearance;
      private MenuGroupChoices groups;
@@ -26,16 +27,16 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKey
      private String appearanceKey="",themeName="",styleName="";
      private boolean disposed;
      private String fingerprint="";
-@@ -108,7 +120,7 @@
+@@ -110,7 +122,7 @@ public final class MenuKeyboardView extends LinearLayout {
          view.setMinHeight(dp(40));clickable(view,style.getStyle(name),run);return view;
      }
      private void heading(){
--        String title=page==Page.SWITCHES?"方案开关":page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":"菜单";
-+        String title=page==Page.PRESETS?"长按 · "+presetTitle:page==Page.SWITCHES?"方案开关":page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":"菜单";
+-        String title=page==Page.SWITCHES?"方案开关":page==Page.EFFECTS?"键盘特效":page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":"菜单";
++        String title=page==Page.PRESETS?"长按 · "+presetTitle:page==Page.SWITCHES?"方案开关":page==Page.EFFECTS?"键盘特效":page==Page.GROUPS?"选择方案组":page==Page.SCHEMES?"选择输入方案":page==Page.THEMES?"选择主题":page==Page.STYLES?"选择样式":page==Page.SCRIPTS?"脚本":page==Page.TOOLS?"工具":"菜单";
          header.removeAllViews();header.addView(panelUi.header(title,page!=Page.MENU,this::back,()->edit(true)),new LayoutParams(-1,-1));
      }
      private void showPage(Page target){page=target;fingerprint="";refresh();scroll.scrollTo(0,0);}
-@@ -157,11 +169,19 @@
+@@ -163,12 +175,20 @@ public final class MenuKeyboardView extends LinearLayout {
              appearanceKey=selectedAppearance;themeName=MenuAppearanceChoices.currentName(true);styleName=MenuAppearanceChoices.currentName(false);
          }
          stamp.append('|').append(Config.getGroup()).append('|').append(selectedAppearance);
@@ -46,6 +47,7 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKey
 +            stamp.append("|bind=").append(presetTarget==null?"":String.valueOf(Function.loadString(getContext(),buttonPref(presetTarget),"")));
 +        }
          if(snapshot!=null){stamp.append(snapshot.schemaId).append(snapshot.options);for(SchemaItem item:snapshot.schemes)stamp.append(item.getId()).append(item.getName());for(MenuSnapshot.Option opt:snapshot.switches)stamp.append(opt.index).append(opt.orderKey).append(opt.label).append(opt.nextLabel);}
+         for(String toggle:KeyboardEffectConfig.toggleNames())stamp.append('|').append(toggle).append('=').append(Config.isKeyboardEffectEnabled(toggle));
          if(stamp.toString().equals(fingerprint))return;fingerprint=stamp.toString();
          heading();body.removeAllViews();refreshBody(rime,snapshot);MenuPanelUi.insetShadows(scroll,body);
      }
@@ -55,12 +57,14 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKey
          if(page==Page.SCRIPTS||page==Page.TOOLS){
              final MenuResourceChoices choices=resources;
              if(choices.items.isEmpty()){row(text(choices.tools?"暂无工具，请在工具文件夹中添加工具":"暂无脚本，请在脚本文件夹中添加脚本",face("schema")),dp(48));return;}
-@@ -277,12 +297,468 @@
+@@ -300,14 +320,470 @@ public final class MenuKeyboardView extends LinearLayout {
          }
          String fallback = toggleEvent(event) ? "" : event.getLabel();
          if (fallback == null || fallback.isEmpty()) fallback = "按钮 " + index;
--        MenuKeyState.Display display = MenuKeyState.resolve(entry, Key.presetKeys, fallback, snapshot::option);
-+        MenuKeyState.Display display = MenuKeyState.resolve(entry, presetTable(), fallback, snapshot::option);
+-        MenuKeyState.Display display = MenuKeyState.resolve(entry, Key.presetKeys, fallback,
++        MenuKeyState.Display display = MenuKeyState.resolve(entry, presetTable(), fallback,
+                 name -> Config.isKeyboardEffectToggle(name) ? Config.isKeyboardEffectEnabled(name)
+                         : snapshot != null && snapshot.option(name));
          KeyStyle key = face("key");
          LuaValue named = entry.istable() ? entry.get("style") : LuaValue.NIL;
          if (named.type() == LuaValue.TSTRING) key = ThemeManager.getStyle().getKeyStyle(named.tojstring(), key);
@@ -191,7 +195,7 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKey
 +            return send;
 +        }
 +        return command.replaceFirst("^.*/","").replaceFirst("\\.lua$","");
-+    }
+     }
 +    /**
 +     * 执行绑定的 preset_keys 项。
 +     *
@@ -523,7 +527,7 @@ diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/keyboard/MenuKey
 +            if(!value.isEmpty())return value;
 +        }
 +        return "";
-     }
++    }
 +
      private void row(View view,int height){LayoutParams lp=new LayoutParams(-1,height);lp.bottomMargin=dimension(style,"spacing",8,0,32);body.addView(view,lp);}
  }
