@@ -1,0 +1,79 @@
+diff --git a/app/src/main/java/com/osfans/trime/core/Rime.java b/app/src/main/java/com/osfans/trime/core/Rime.java
+index 105cbf9..9efad24 100644
+--- a/app/src/main/java/com/osfans/trime/core/Rime.java
++++ b/app/src/main/java/com/osfans/trime/core/Rime.java
+@@ -1108,6 +1108,44 @@ public class Rime implements RimeApi, RimeLifecycleOwner {
+         handleRimeMessage(7, new Object[]{getRimeStatus()});
+     }
+ 
++    /** {@link #queryMaintenanceState()} 的返回值：维护线程仍在跑。 */
++    public static final int MAINTENANCE_BUSY = 1;
++    /** 维护线程已退出，引擎空闲。 */
++    public static final int MAINTENANCE_IDLE = 0;
++    /**
++     * 查不到状态。两种情况：native 库是旧的（没有这个方法），或者引擎还没初始化。
++     * 调用方必须把它当成「未知」，不能当成「已完成」。
++     */
++    public static final int MAINTENANCE_UNKNOWN = -1;
++
++    /**
++     * 引擎是否仍在维护（部署/同步任务的 native 工作线程还没退出）。
++     * <p>
++     * 这个查询是必须的：sync_user_data() 的返回值只代表「任务已排入队列并成功启动维护线程」，
++     * 真正的同步工作在 std::async 出来的维护线程里跑（librime deployer.cc 的 StartWork），
++     * 那句 return work_.valid() 在同步连文件都还没开始拷的时候就已经返回 true 了。
++     * 想判断「是否真的同步完了」，只能看维护模式有没有退出：
++     * IsMaintenanceMode() = maintenance_mode_ && IsWorking()。
++     * <p>
++     * 维护期间 native 的 session() 恒返回 0，任何键处理/取上下文都是空结果，
++     * 所以调用方在拿到 {@link #MAINTENANCE_IDLE} 之前不应该继续往下走。
++     *
++     * @return {@link #MAINTENANCE_BUSY} / {@link #MAINTENANCE_IDLE} / {@link #MAINTENANCE_UNKNOWN}
++     */
++    public static int queryMaintenanceState() {
++        try {
++            return nativeIsMaintenanceMode() ? MAINTENANCE_BUSY : MAINTENANCE_IDLE;
++        } catch (RuntimeException | LinkageError e) {
++            // 最常见的是 UnsatisfiedLinkError：Java 侧更新了、.so 还是旧的。
++            // 这里必须返回 UNKNOWN 而不是 IDLE —— 谎报「空闲」会让调用方
++            // 在同步刚开始时就以为完成了。
++            Log.w("rime", "Unable to query maintenance state", e);
++            return MAINTENANCE_UNKNOWN;
++        }
++    }
++
++    private static native boolean nativeIsMaintenanceMode();
++
+     private static native boolean syncRimeUserDataForOperation(long operationId);
+     private static native int getRimeMaintenanceState(long operationId);
+     private static native void joinRimeMaintenance();
+diff --git a/app/src/main/jni/librime_jni/rime_jni.cc b/app/src/main/jni/librime_jni/rime_jni.cc
+index 3aeb9a9..d1a19a6 100644
+--- a/app/src/main/jni/librime_jni/rime_jni.cc
++++ b/app/src/main/jni/librime_jni/rime_jni.cc
+@@ -304,6 +304,13 @@ class Rime {
+     synchronizing_ = false;
+   }
+ 
++  // 维护模式是否仍在进行。sync_user_data() 只负责把任务排进队列并起线程，
++  // 真正的同步在 work thread 里跑（见 librime deployer.cc StartWork），
++  // 所以「已启动」与「已完成」必须分开判断。
++  bool isMaintenanceMode() {
++    return rime && rime->is_maintenance_mode();
++  }
++
+  private:
+   RimeApi *rime;
+   std::shared_ptr<SessionHolder> session_;
+@@ -428,6 +435,11 @@ Java_com_osfans_trime_core_Rime_joinRimeMaintenance(JNIEnv *, jclass) {
+   Rime::Instance().joinMaintenance();
+ }
+ 
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_osfans_trime_core_Rime_nativeIsMaintenanceMode(JNIEnv *, jclass) {
++  return Rime::Instance().isMaintenanceMode();
++}
++
+ extern "C" JNIEXPORT jstring JNICALL
+ Java_com_osfans_trime_core_Rime_getRimeSyncDirectory(JNIEnv *env, jclass) {
+   char directory[4096] = {};

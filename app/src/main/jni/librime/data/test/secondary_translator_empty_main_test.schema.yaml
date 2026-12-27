@@ -1,0 +1,15 @@
+schema:
+  schema_id: secondary_translator_empty_main_test
+  name: Secondary translator with empty main dictionary
+  version: "1"
+engine:
+  translators:
+    - table_translator
+    - table_translator@secondary
+translator:
+  dictionary: ""
+  user_dict: custom_phrase
+secondary:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_empty_main
+  algebra: []

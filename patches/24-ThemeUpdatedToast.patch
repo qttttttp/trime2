@@ -1,0 +1,40 @@
+diff -ruN --no-dereference a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+--- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
++++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+@@ -299,10 +299,36 @@
+ 
+     private static void notifyPatchUpdated(File base,String kind,String token){
+         if(TrimeService.getInstance()==null)return;
++        // 内置默认主题的 base 随 APK 一起被上游更新，头部记录的指纹几乎每次升级都会变，
++        // 这类差异属预期，提示出来只是噪声。仅对用户自建的主题与样式保留提示。
++        if(isBuiltinDefault(base))return;
+         com.osfans.trime.editor.LuaPatchNotices.notifyOnce(base,token,
+                 () -> sendMsg(LuaPatchManager.updateMessage(kind)));
+     }
+ 
++    /**
++     * 该 base 文件是否属于内置默认主题（主题本体或其下任意样式）。
++     *
++     * 路径形态：
++     *   主题 themes/&lt;名&gt;/main.lua
++     *   样式 themes/&lt;主题名&gt;/styles/&lt;样式名&gt;/main.lua
++     * 两者的第一层目录都是主题名，所以统一按「主题目录之后的第一段」判断。
++     * 没落在数据目录里的（走 assets 相对路径）按内置处理。
++     */
++    private static boolean isBuiltinDefault(File base){
++        if(base==null)return false;
++        String root=new File(Config.getThemeDir()).getAbsolutePath();
++        String path=base.getAbsolutePath();
++        if(!path.startsWith(root))return true;
++        String rest=path.substring(root.length());
++        while(rest.startsWith("/")||rest.startsWith("\\"))rest=rest.substring(1);
++        int cut=rest.indexOf('/');
++        int cut2=rest.indexOf('\\');
++        if(cut<0||(cut2>=0&&cut2<cut))cut=cut2;
++        String themeName=cut<0?rest:rest.substring(0,cut);
++        return "default".equals(themeName);
++    }
++
+     public static Style getStyle() {
+         if (mStyle == null)
+             mStyle = new Style(mColor);

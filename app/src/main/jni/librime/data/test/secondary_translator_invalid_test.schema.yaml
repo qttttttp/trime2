@@ -1,0 +1,11 @@
+schema:
+  schema_id: secondary_translator_invalid_test
+  name: Invalid secondary translator algebra
+  version: "1"
+engine:
+  translators:
+    - table_translator@secondary
+secondary:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_invalid
+  algebra: invalid

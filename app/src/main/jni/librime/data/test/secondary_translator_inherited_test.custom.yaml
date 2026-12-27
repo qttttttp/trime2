@@ -1,0 +1,4 @@
+patch:
+  secondary/prism: secondary_translator_test_inherited
+  secondary/algebra:
+    - xform/^zhong$/patched_zhong/

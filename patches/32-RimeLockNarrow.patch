@@ -1,0 +1,21 @@
+diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+index f3dc339..f54e1b9 100644
+--- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
++++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+@@ -460,10 +460,13 @@
+ 
+     public static String getKeyboardAlphabet(String schema) {
+         TrimeService service = TrimeService.getInstance();
++        boolean ready;
+         synchronized (Rime.class) {
+-            boolean ready = service != null && service.getRime() != null && service.getRime().isReady();
+-            return KeyboardResolver.alphabet(schema, new File(Config.getUserDataDir()), DataManager.getSharedDataDir(), ready);
+-        }
++            ready = service != null && service.getRime() != null && service.getRime().isReady();
++        }
++        // 磁盘读取不依赖引擎锁：在锁内做 KeyboardResolver.alphabet() 会长时间占用
++        // Rime.class，阻塞主线程 getRimeOption() 等 native 调用。
++        return KeyboardResolver.alphabet(schema, new File(Config.getUserDataDir()), DataManager.getSharedDataDir(), ready);
+     }
+ 
+     public static synchronized int loadSound(String soundPath) {

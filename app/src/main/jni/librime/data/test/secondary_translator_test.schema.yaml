@@ -1,0 +1,59 @@
+schema:
+  schema_id: secondary_translator_test
+  name: Secondary translator deployment test
+  version: "1"
+
+engine:
+  translators:
+    - script_translator
+    - table_translator@secondary
+    - script_translator@raw
+    - reverse_lookup_translator
+    - table_translator@custom_phrase
+    - table_translator@legacy
+    - lua_translator@lua_custom
+
+speller:
+  algebra:
+    - xform/^zhong$/main_zhong/
+
+translator:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_main
+
+secondary:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_secondary
+  algebra:
+    - xform/^zhong$/secondary_zhong/
+
+raw:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_raw
+  algebra: []
+
+reverse_lookup:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_reverse
+  algebra:
+    - xform/^zhong$/reverse_zhong/
+
+custom_phrase:
+  dictionary: ""
+  user_dict: custom_phrase
+  algebra: []
+
+# Existing references, unused nodes and Lua translators must not be compiled.
+legacy:
+  dictionary: must_not_deploy
+  prism: secondary_translator_test_legacy
+
+unused:
+  dictionary: must_not_deploy
+  prism: secondary_translator_test_unused
+  algebra: []
+
+lua_custom:
+  dictionary: must_not_deploy
+  prism: secondary_translator_test_lua
+  algebra: []
