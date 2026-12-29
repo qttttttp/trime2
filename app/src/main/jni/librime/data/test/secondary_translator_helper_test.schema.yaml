@@ -1,0 +1,10 @@
+schema:
+  schema_id: secondary_translator_helper_test
+  name: Legacy helper schema without engine
+  version: "1"
+speller:
+  algebra:
+    - xform/^zhong$/main_zhong/
+translator:
+  dictionary: dictionary_test
+  prism: secondary_translator_test_main
