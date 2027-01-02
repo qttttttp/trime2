@@ -1,0 +1,66 @@
+diff --git a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+index 3ab9fbf..f3dc339 100644
+--- a/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
++++ b/app/src/main/java/com/osfans/trime/theme/ThemeManager.java
+@@ -57,6 +57,7 @@
+     private static String mLoadedStyleName;
+     private static Vibrator vibrator;
+     private static SoundPool mSoundPool;
++    private static final java.util.HashMap<String, Integer> mSoundSampleIds = new java.util.HashMap<>();
+     private static InlineModeType mInlineModeType = null;
+     private static AiClient mAiClient;
+     private static AiClient mAsrClient2;
+@@ -465,7 +466,10 @@
+         }
+     }
+ 
+-    public static int loadSound(String soundPath) {
++    public static synchronized int loadSound(String soundPath) {
++        if (soundPath == null) return -1;
++        Integer cached = mSoundSampleIds.get(soundPath);
++        if (cached != null) return cached;
+         Log.w("theme", "loadSound: " + soundPath);
+         if (mSoundPool == null) {
+             AudioAttributes attributes = new AudioAttributes.Builder()
+@@ -479,10 +483,17 @@
+             mSoundPool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
+                 @Override
+                 public void onLoadComplete(SoundPool soundPool, int sampleId, int status) {
+-                    //if (status != 0) {
+                     // status 为 0 表示成功，非 0 表示失败
+-                    Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
+-                    //}
++                    if (status != 0) {
++                        Log.e("SoundHelper", "加载失败！ID: " + sampleId + " 状态码: " + status);
++                        synchronized (ThemeManager.class) {
++                            java.util.Iterator<java.util.Map.Entry<String, Integer>> it =
++                                    mSoundSampleIds.entrySet().iterator();
++                            while (it.hasNext()) {
++                                if (it.next().getValue() == sampleId) it.remove();
++                            }
++                        }
++                    }
+                 }
+             });
+         }
+@@ -492,7 +503,9 @@
+             Log.e("SoundHelper", "文件根本不存在: " + soundPath);
+             return -1;
+         }
+-        return mSoundPool.load(soundPath, 1);
++        int sampleId = mSoundPool.load(soundPath, 1);
++        if (sampleId > 0) mSoundSampleIds.put(soundPath, sampleId);
++        return sampleId;
+     }
+ 
+     public static void play(int soundId) {
+@@ -502,7 +515,8 @@
+         }
+     }
+ 
+-    public static void clearSound() {
++    public static synchronized void clearSound() {
++        mSoundSampleIds.clear();
+         if (mSoundPool != null) {
+             mSoundPool.release();
+             mSoundPool = null;

@@ -1,0 +1,39 @@
+diff --git a/app/src/main/jni/librime_jni/rime_jni.cc b/app/src/main/jni/librime_jni/rime_jni.cc
+index c9841c4..cce472a 100644
+--- a/app/src/main/jni/librime_jni/rime_jni.cc
++++ b/app/src/main/jni/librime_jni/rime_jni.cc
+@@ -35,6 +35,10 @@
+ };
+ std::atomic<jlong> operationId{0};
+ std::atomic<int> operationResult{Preparing};
++
++// Set only when this JNI compat layer turns on private_mode on behalf of an
++// editor privacy restriction; avoids clearing a schema's own private_mode.
++bool editorPrivateModeSet = false;
+ 
+ bool isEngineProgressLog(const char *message, size_t length) {
+   const std::string_view text(message, length);
+@@ -205,7 +209,22 @@
+ 
+   void setEditorLearningDisabled(bool disabled) {
+     auto current = rime::Service::instance().GetSession(session(false));
+-    if (current) current->SetLearningDisabled(disabled);
++    if (!current) return;
++    auto *ctx = current->context();
++    if (!ctx) return;
++    // gitlink 锁定的 nirenr/librime@3593033 没有 Session::SetLearningDisabled；
++    // 该版本的 Memory::OnCommit 已通过 context->get_option("private_mode")
++    // 抑制自造词记忆与词频学习，且该键无 '_' 前缀，切方案不会被
++    // Context::ClearTransientOptions() 清除，语义等价。
++    if (disabled) {
++      if (!ctx->get_option("private_mode")) {
++        editorPrivateModeSet = true;
++        ctx->set_option("private_mode", true);
++      }
++    } else if (editorPrivateModeSet) {
++      editorPrivateModeSet = false;
++      ctx->set_option("private_mode", false);
++    }
+   }
+ 
+   bool getOption(std::string_view key) {

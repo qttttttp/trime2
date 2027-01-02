@@ -1,0 +1,61 @@
+diff --git a/app/src/main/jni/librime_jni/schema_codes.cc b/app/src/main/jni/librime_jni/schema_codes.cc
+index 342b44e..b03136f 100644
+--- a/app/src/main/jni/librime_jni/schema_codes.cc
++++ b/app/src/main/jni/librime_jni/schema_codes.cc
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "schema_codes.h"
++#include <rime/dict/reverse_lookup_dictionary.h>
+ #include <rime/gear/reverse_lookup_translator.h>
++#include <rime/gear/translator_commons.h>
+ #include <rime/schema.h>
+ #include <rime/ticket.h>
+ 
+@@ -50,6 +52,38 @@
+   return first.empty() ? ReverseConfig{"reverse_lookup", main}
+                        : ReverseConfig{first, "translator"};
+ }
++// librime@3593033 (gitlink) does not yet expose ReverseLookupTranslator::LookupCodes
++// that upstream 56d8a7b's schema_codes.cc calls. Use the same comment path as
++// ReverseLookupTranslation::Peek(): ReverseLookupDictionary::ReverseLookup()
++// followed by the namespace's comment_formatter(). No speller/algebra or Prism
++// input variants are expanded.
++std::vector<std::string> LookupCodes(const Ticket& ticket,
++                                     const std::vector<std::string>& words,
++                                     const std::string& default_target) {
++  std::vector<std::string> result(words.size());
++  if (!ticket.schema) return result;
++  Config* config = ticket.schema->config();
++  if (!config) return result;
++  string ns = ticket.name_space;
++  if (ns == "translator") ns = "reverse_lookup";
++  string target = default_target;
++  config->GetString(ns + "/target", &target);
++  if (target.empty()) target = "translator";
++  auto* rev_component = ReverseLookupDictionary::Require("reverse_lookup_dictionary");
++  if (!rev_component) return result;
++  an<ReverseLookupDictionary> rev_dict(
++      rev_component->Create(Ticket(ticket.schema, target)));
++  if (!rev_dict || !rev_dict->Load()) return result;
++  TranslatorOptions options(Ticket(ticket.schema, ns));
++  for (size_t i = 0; i < words.size(); ++i) {
++    string tips;
++    if (rev_dict->ReverseLookup(words[i], &tips)) {
++      options.comment_formatter().Apply(&tips);
++      result[i] = tips;
++    }
++  }
++  return result;
++}
+ }  // namespace
+ 
+ std::vector<std::string> HandwritingCodes(rime::Schema* schema, const std::vector<std::string>& words) {
+@@ -63,7 +97,6 @@
+   for (auto& text : texts) if (text.size() > 128) text.clear();
+   // Share the native reverse translator's exact comment path. Do not expand
+   // speller/algebra or Prism input variants into additional displayed codes.
+-  return ReverseLookupTranslator::LookupCodes(
+-      Ticket(schema, reverse.ns), texts, reverse.default_target);
++  return LookupCodes(Ticket(schema, reverse.ns), texts, reverse.default_target);
+ }
+ }  // namespace trime
